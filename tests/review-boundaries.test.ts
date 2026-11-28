@@ -366,6 +366,56 @@ test('큰 고정 diff는 잘리지 않은 UTF-8 첨부로 전송하고 대상 SH
   assert.equal(f.posts[0].commit_id, head);
 }));
 
+test('프롬프트는 너무 커서 다 못 보는 변경을 ACCESS_FAILED 가 아니라 부분 검토로 답하게 한다 (causal-spacetime#120)', async () => {
+  for (const attached of [false, true]) await fixture(async f => {
+    if (attached) f.controls.diff = diff + '+big\n'.repeat(30_000);
+    assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'posted');
+    assert.equal(!!f.controls.attachments[0], attached);
+    const prompt = f.controls.prompts[0];
+    assert.match(prompt, /ACCESS_FAILED는 고정 diff나 첨부를 열지 못했거나 끝까지 읽지 못했을 때만/);
+    assert.match(prompt, /"unreviewed" 문자열 배열/);
+    if (!attached) return;
+    assert.match(prompt, /Python 등으로 전체를 읽으세요/);
+    assert.doesNotMatch(prompt, /일부만 읽거나/, '"전부 못 보면 ACCESS_FAILED" 규칙이 남으면 큰 PR 은 영영 리뷰되지 않는다');
+  });
+});
+
+test('다 못 본 리뷰는 approve 로 답해도 승인·수렴하지 않고 못 본 범위를 밝힌다 (causal-spacetime#120)', async () => fixture(async f => {
+  const send = f.driver.sendAndCollect.bind(f.driver);
+  f.driver.sendAndCollect = async (...args) => {
+    await send(...args);
+    return JSON.stringify({ summary: '검토한 코드에는 지적할 것이 없습니다.', approval: 'approve', comments: [],
+      reviewedHeadSha: head, reviewedBaseSha: base, unreviewed: ['docs/results/**/*.json — 결과 데이터 110개'] });
+  };
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'posted');
+  assert.equal(f.posts[0].event, 'COMMENT', '본 적 없는 변경에 APPROVE 가 달리면 안 된다');
+  assert.match(f.posts[0].body, /\*\*부분 검토\*\*/);
+  assert.match(f.posts[0].body, /- docs\/results\/\*\*\/\*\.json — 결과 데이터 110개/);
+  assert.equal(f.ctx.state, 'AWAITING_AUTHOR', '부분 검토로 CONVERGED 가 되면 안 된다');
+  assert.match(f.ctx.history.at(-1)!.note ?? '', /부분 검토\(미검토 1건\)/);
+}));
+
+test('unreviewed 는 문자열 배열만 받고, 비어 있지 않으면 approve 를 comment 로 낮춘다', () => {
+  const review = { summary: 's', approval: 'approve', comments: [], reviewedHeadSha: head, reviewedBaseSha: base };
+  const partial = parseGPTResponse(JSON.stringify({ ...review, unreviewed: ['  data/**/*.json — 결과  ', ''] }));
+  assert.equal(partial.parsed, true);
+  assert.equal(partial.approval, 'comment');
+  assert.deepEqual(partial.unreviewed, ['data/**/*.json — 결과']);
+  assert.equal(parseGPTResponse(JSON.stringify({ ...review, approval: 'request_changes', unreviewed: ['a'] })).approval,
+    'request_changes');
+  // 없거나 비면 전체를 본 리뷰다
+  for (const unreviewed of [undefined, null, [], ['  ']]) {
+    const r = parseGPTResponse(JSON.stringify({ ...review, unreviewed }));
+    assert.equal(r.parsed, true);
+    assert.equal(r.approval, 'approve');
+    assert.equal(r.unreviewed, undefined);
+  }
+  // 형식이 틀리면 무엇을 못 봤는지 알 수 없다 — 승인이 새지 않게 리뷰 전체를 거부한다
+  for (const unreviewed of ['a', [1], [{ path: 'a' }], {}]) {
+    assert.equal(parseGPTResponse(JSON.stringify({ ...review, unreviewed })).parsed, false, JSON.stringify(unreviewed));
+  }
+});
+
 test('다른 대상을 확인한 응답은 게시하지 않는다', async () => await fixture(async f => {
   f.controls.wrongTarget = true;
   assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'failed');

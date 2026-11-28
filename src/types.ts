@@ -17,6 +17,11 @@ export interface ReviewResult {
   /** 모델이 확인한 고정 diff의 양 끝. 실제 게시 시 저장된 대상과 대조한다. */
   reviewedHeadSha?: string;
   reviewedBaseSha?: string;
+  /**
+   * 변경이 너무 커서 검토하지 못한 파일·경로 (없으면 변경 전체를 검토한 리뷰).
+   * 비어 있지 않으면 `approval` 은 approve 가 아니다 — 파서가 그렇게 만든다 (`parseGPTResponse`).
+   */
+  unreviewed?: string[];
 }
 
 export interface PRInfo {

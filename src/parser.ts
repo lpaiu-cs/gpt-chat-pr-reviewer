@@ -47,13 +47,17 @@ function parseReview(text: string, raw: string): ReviewResult | null {
         ['approve', 'request_changes', 'comment'].includes(obj.approval) &&
         Array.isArray(obj.comments) && obj.comments.every(isComment) &&
         (obj.reviewedHeadSha === undefined || typeof obj.reviewedHeadSha === 'string') &&
-        (obj.reviewedBaseSha === undefined || typeof obj.reviewedBaseSha === 'string')) {
+        (obj.reviewedBaseSha === undefined || typeof obj.reviewedBaseSha === 'string') &&
+        (obj.unreviewed == null || (Array.isArray(obj.unreviewed) && obj.unreviewed.every((u: unknown) => typeof u === 'string')))) {
+      const unreviewed = ((obj.unreviewed ?? []) as string[]).map(u => u.trim()).filter(Boolean);
       return {
         summary: obj.summary,
-        approval: obj.approval,
+        // 다 보지 못한 리뷰는 승인이 아니다. 여기서 정해 두면 수렴 판정·게시 이벤트·기록이 모두 따른다.
+        approval: unreviewed.length > 0 && obj.approval === 'approve' ? 'comment' : obj.approval,
         comments: obj.comments,
         reviewedHeadSha: obj.reviewedHeadSha,
         reviewedBaseSha: obj.reviewedBaseSha,
+        ...(unreviewed.length > 0 ? { unreviewed } : {}),
         raw,
         parsed: true,
       };
