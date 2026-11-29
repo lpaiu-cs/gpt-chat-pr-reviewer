@@ -187,7 +187,7 @@ export function buildReviewBody(
   body += `\n\n${review.summary}`;
   if (unreviewed.length > 0) {
     body += '\n\n---\n\n### 검토하지 못한 범위\n';
-    for (const u of unreviewed.slice(0, UNREVIEWED_SHOWN)) body += `\n- ${u.replace(/\s+/g, ' ')}`;
+    for (const u of unreviewed.slice(0, UNREVIEWED_SHOWN)) body += `\n- ${u}`;
     if (unreviewed.length > UNREVIEWED_SHOWN) body += `\n- … 외 ${unreviewed.length - UNREVIEWED_SHOWN}건`;
   }
   return body;
@@ -234,7 +234,8 @@ export async function postReviewToGitHub(
 
   // 남은 지적이 없고 판정도 approve 가 아니면 새로 전할 말이 없다. 요약만 다른
   // 리뷰를 또 올리면 스레드만 두 벌이 되고, 그걸 사람이 손으로 숨겨야 한다.
-  if (kept.length === 0 && review.comments.length > 0 && review.approval !== 'approve') {
+  // 부분 검토는 예외다 — 이 커밋에서 무엇을 못 봤는지가 새로 전할 말이다 (#70 리뷰).
+  if (kept.length === 0 && review.comments.length > 0 && review.approval !== 'approve' && !review.unreviewed) {
     console.log(chalk.yellow('  ⚠ 전부 이미 지적한 내용입니다 — 리뷰를 게시하지 않습니다.'));
     return { posted: false, inline: 0, inBody: 0, duplicates: dropped.length };
   }

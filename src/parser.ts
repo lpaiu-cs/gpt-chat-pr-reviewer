@@ -49,7 +49,8 @@ function parseReview(text: string, raw: string): ReviewResult | null {
         (obj.reviewedHeadSha === undefined || typeof obj.reviewedHeadSha === 'string') &&
         (obj.reviewedBaseSha === undefined || typeof obj.reviewedBaseSha === 'string') &&
         (obj.unreviewed == null || (Array.isArray(obj.unreviewed) && obj.unreviewed.every((u: unknown) => typeof u === 'string')))) {
-      const unreviewed = ((obj.unreviewed ?? []) as string[]).map(u => u.trim()).filter(Boolean);
+      // 한 줄씩 쓰인다 (본문 목록 · 다음 라운드 프롬프트) — 줄바꿈이 목록 항목을 쪼개지 않게 여기서 편다.
+      const unreviewed = ((obj.unreviewed ?? []) as string[]).map(u => u.replace(/\s+/g, ' ').trim()).filter(Boolean);
       return {
         summary: obj.summary,
         // 다 보지 못한 리뷰는 승인이 아니다. 여기서 정해 두면 수렴 판정·게시 이벤트·기록이 모두 따른다.

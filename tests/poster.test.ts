@@ -60,7 +60,7 @@ test('buildReviewBody: 전체 본문 모양', () => {
 });
 
 test('buildReviewBody: 부분 검토는 판정 바로 밑에 밝히고, 못 본 범위를 한도까지 나열한다', () => {
-  const unreviewed = Array.from({ length: 52 }, (_, i) => `data/${i}.json\n— 결과`);
+  const unreviewed = Array.from({ length: 52 }, (_, i) => `data/${i}.json — 결과`);
   const body = buildReviewBody({ ...review, approval: 'comment', unreviewed }, { round: 1 });
   assert.ok(body.indexOf('**판정:') < body.indexOf('**부분 검토**'));
   assert.ok(body.indexOf('**부분 검토**') < body.indexOf('요약입니다'));

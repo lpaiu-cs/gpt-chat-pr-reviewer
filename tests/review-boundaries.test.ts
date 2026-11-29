@@ -9,6 +9,7 @@ import { loadConfig } from '../src/config.js';
 import { createContext, saveContext, loadContext, listContexts } from '../src/state/store.js';
 import { runRound, syncPR, applySyncEvents } from '../src/reviewer.js';
 import { parseGPTResponse } from '../src/parser.js';
+import { commentDigest } from '../src/poster.js';
 import type { AppConfig, PRContext } from '../src/types.js';
 import type { ChatGPTDriver, PromptAttachment } from '../src/chatgpt.js';
 import { findRoundBaseline, GenerationEndedError, ResponseTimeoutError } from '../src/chatgpt.js';
@@ -395,9 +396,50 @@ test('다 못 본 리뷰는 approve 로 답해도 승인·수렴하지 않고 �
   assert.match(f.ctx.history.at(-1)!.note ?? '', /부분 검토\(미검토 1건\)/);
 }));
 
+test('못 본 범위는 다음 라운드의 검토 의무로 남는다 — 새 대화에서 시작해도 (#70 리뷰)', async () => fixture(async f => {
+  const answers = [
+    { summary: '코드만 봤습니다.', approval: 'approve', comments: [], unreviewed: ['docs/results/**/*.json — 결과 데이터 110개'] },
+    { summary: '남은 범위까지 봤습니다.', approval: 'approve', comments: [] },
+  ];
+  const send = f.driver.sendAndCollect.bind(f.driver);
+  f.driver.sendAndCollect = async (...args) => {
+    await send(...args);
+    return JSON.stringify({ ...answers.shift(), reviewedHeadSha: head, reviewedBaseSha: base });
+  };
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'posted');
+  assert.deepEqual(loadContext(f.cfg, 'o', 'r', 1)!.unreviewed, ['docs/results/**/*.json — 결과 데이터 110개']);
+  assert.doesNotMatch(f.controls.prompts[0], /이전 라운드에서 검토하지 못한 범위/);
+  // 대화 회전·복귀 실패로 2차를 새 대화에서 시작한다 — 그 대화에는 1차의 목록이 없다
+  f.ctx.state = 'REVIEW_DUE';
+  delete f.ctx.conversationUrl;
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'clean');
+  assert.match(f.controls.prompts[1], /이전 라운드에서 검토하지 못한 범위[^\n]*\n- docs\/results\/\*\*\/\*\.json — 결과 데이터 110개\n/);
+  assert.equal(f.ctx.state, 'CONVERGED');
+  assert.equal(loadContext(f.cfg, 'o', 'r', 1)!.unreviewed, undefined, '남은 범위까지 본 라운드가 의무를 지운다');
+}));
+
+test('부분 검토는 인라인이 전부 중복이어도 게시하고 이력에 남긴다 (#70 리뷰)', async () => fixture(async f => {
+  // 같은 자리·같은 내용의 지적이 아직 열려 있다
+  f.ctx.threads = [{ id: 'T0', path: 'x.ts', line: 1, isResolved: false, authorReplied: false, round: 1,
+    snippet: 'fix this', digest: commentDigest('fix this') }];
+  const send = f.driver.sendAndCollect.bind(f.driver);
+  f.driver.sendAndCollect = async (...args) => {
+    await send(...args);
+    return JSON.stringify({ summary: '앞선 지적이 그대로입니다.', approval: 'request_changes',
+      comments: [{ path: 'x.ts', line: 1, body: 'fix this' }],
+      reviewedHeadSha: head, reviewedBaseSha: base, unreviewed: ['data/new/**/*.json — 새 결과 데이터'] });
+  };
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'posted');
+  assert.equal(f.posts.length, 1, '이 커밋에서 못 본 범위가 GitHub 에 남아야 한다');
+  assert.equal((f.posts[0].comments ?? []).length, 0, '중복 지적은 다시 달지 않는다');
+  assert.match(f.posts[0].body, /- data\/new\/\*\*\/\*\.json — 새 결과 데이터/);
+  assert.match(f.ctx.history.at(-1)!.note ?? '', /중복 1개 제외\) · 부분 검토\(미검토 1건\)/);
+}));
+
 test('unreviewed 는 문자열 배열만 받고, 비어 있지 않으면 approve 를 comment 로 낮춘다', () => {
   const review = { summary: 's', approval: 'approve', comments: [], reviewedHeadSha: head, reviewedBaseSha: base };
-  const partial = parseGPTResponse(JSON.stringify({ ...review, unreviewed: ['  data/**/*.json — 결과  ', ''] }));
+  // 항목은 한 줄로 편다 — 본문 목록과 다음 라운드 프롬프트가 줄 단위로 쓴다
+  const partial = parseGPTResponse(JSON.stringify({ ...review, unreviewed: ['  data/**/*.json\n— 결과  ', ''] }));
   assert.equal(partial.parsed, true);
   assert.equal(partial.approval, 'comment');
   assert.deepEqual(partial.unreviewed, ['data/**/*.json — 결과']);
