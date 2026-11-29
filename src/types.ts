@@ -17,6 +17,11 @@ export interface ReviewResult {
   /** 모델이 확인한 고정 diff의 양 끝. 실제 게시 시 저장된 대상과 대조한다. */
   reviewedHeadSha?: string;
   reviewedBaseSha?: string;
+  /**
+   * 변경이 너무 커서 검토하지 못한 파일·경로 (없으면 변경 전체를 검토한 리뷰).
+   * 비어 있지 않으면 `approval` 은 approve 가 아니다 — 파서가 그렇게 만든다 (`parseGPTResponse`).
+   */
+  unreviewed?: string[];
 }
 
 export interface PRInfo {
@@ -156,6 +161,15 @@ export interface PRContext {
   awaitedThreadIds?: string[];
   /** 게시 성공 후 스레드 조회가 실패해 아직 확정하지 못한 대기 집합. */
   awaitedReview?: { id: number; inline: number };
+  /**
+   * 마지막 라운드가 검토하지 못한 범위 (`ReviewResult.unreviewed`) — 다음 라운드의 검토 의무.
+   *
+   * 고정 블록이 다음 라운드에 그대로 싣는다 (`bindPromptTarget`). 후속 라운드는 "반영 여부와
+   * 새 변경" 을 중심으로 보므로, 이걸 잃으면 새 대화에서 시작한 2차가 한 번도 안 본 파일을
+   * 본 것으로 치고 approve 해 CONVERGED 가 된다 (#70 리뷰). 라운드를 마칠 때마다 그 라운드의
+   * 값으로 갈아 끼운다 — 전부 검토한 라운드가 지운다.
+   */
+  unreviewed?: string[];
   /** POST 전에 저장한다. 재시작 시 같은 키로 이미 게시된 리뷰부터 조회한다. */
   pendingReview?: {
     key: string;

@@ -59,6 +59,17 @@ test('buildReviewBody: 전체 본문 모양', () => {
   );
 });
 
+test('buildReviewBody: 부분 검토는 판정 바로 밑에 밝히고, 못 본 범위를 한도까지 나열한다', () => {
+  const unreviewed = Array.from({ length: 52 }, (_, i) => `data/${i}.json — 결과`);
+  const body = buildReviewBody({ ...review, approval: 'comment', unreviewed }, { round: 1 });
+  assert.ok(body.indexOf('**판정:') < body.indexOf('**부분 검토**'));
+  assert.ok(body.indexOf('**부분 검토**') < body.indexOf('요약입니다'));
+  assert.match(body, /### 검토하지 못한 범위\n\n- data\/0\.json — 결과\n/);
+  assert.match(body, /- data\/49\.json — 결과\n- … 외 2건$/);
+  assert.doesNotMatch(body, /data\/50\.json/);
+  assert.doesNotMatch(buildReviewBody(review, { round: 1 }), /부분 검토|검토하지 못한 범위/);
+});
+
 test('buildReviewBody: 답을 만든 모델·추론 강도를 표기하고, 모르면 생략한다', () => {
   assert.match(buildReviewBody(review, { round: 1, reasoning: 'Latest · Pro (5/5)' }), /추론 모델: Latest · Pro \(5\/5\)/);
   assert.doesNotMatch(buildReviewBody(review, { round: 1 }), /추론 모델/);

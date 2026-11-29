@@ -163,11 +163,15 @@ async function diffForPost(
 const BOT_DISCLAIMER =
   '> 이 리뷰는 자동화 봇에 의한 gpt 리뷰이며, 사용자 의견이나 판단을 담지 않습니다.';
 
+/** 검토하지 못한 범위를 몇 줄까지 펼칠지 — 나머지는 개수만 적는다 (GitHub 리뷰 본문은 65,536자까지다). */
+const UNREVIEWED_SHOWN = 50;
+
 export function buildReviewBody(
   review: ReviewResult,
   opts: Pick<PostOptions, 'round' | 'reasoning'> = {},
 ): string {
   const { round } = opts;
+  const unreviewed = review.unreviewed ?? [];
 
   let body = `## gpt-chat-pr-reviewer`;
   if (round !== undefined) {
@@ -176,7 +180,16 @@ export function buildReviewBody(
   body += `\n\n${BOT_DISCLAIMER}`;
   if (opts.reasoning) body += `\n\n추론 모델: ${opts.reasoning}`;
   body += `\n\n**판정: ${VERDICT_LABEL[review.approval] ?? review.approval}**`;
+  // 판정 바로 밑에 둔다 — 판정만 읽고 변경 전체를 본 리뷰로 받아들이지 않게.
+  if (unreviewed.length > 0) {
+    body += '\n\n**부분 검토** — 변경이 커서 일부를 검토하지 못했습니다 (아래 목록). 이 리뷰는 변경 전체에 대한 승인이 아닙니다.';
+  }
   body += `\n\n${review.summary}`;
+  if (unreviewed.length > 0) {
+    body += '\n\n---\n\n### 검토하지 못한 범위\n';
+    for (const u of unreviewed.slice(0, UNREVIEWED_SHOWN)) body += `\n- ${u}`;
+    if (unreviewed.length > UNREVIEWED_SHOWN) body += `\n- … 외 ${unreviewed.length - UNREVIEWED_SHOWN}건`;
+  }
   return body;
 }
 
@@ -221,7 +234,8 @@ export async function postReviewToGitHub(
 
   // 남은 지적이 없고 판정도 approve 가 아니면 새로 전할 말이 없다. 요약만 다른
   // 리뷰를 또 올리면 스레드만 두 벌이 되고, 그걸 사람이 손으로 숨겨야 한다.
-  if (kept.length === 0 && review.comments.length > 0 && review.approval !== 'approve') {
+  // 부분 검토는 예외다 — 이 커밋에서 무엇을 못 봤는지가 새로 전할 말이다 (#70 리뷰).
+  if (kept.length === 0 && review.comments.length > 0 && review.approval !== 'approve' && !review.unreviewed) {
     console.log(chalk.yellow('  ⚠ 전부 이미 지적한 내용입니다 — 리뷰를 게시하지 않습니다.'));
     return { posted: false, inline: 0, inBody: 0, duplicates: dropped.length };
   }

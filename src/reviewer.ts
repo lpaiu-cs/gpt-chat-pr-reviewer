@@ -866,6 +866,14 @@ function assertReviewable(result: ReviewResult): boolean {
   return true;
 }
 
+/** 게시 전 판정 한 줄. 부분 검토는 경고로 남긴다 — 대시보드는 색으로 심각도를 가른다. */
+function logVerdict(result: ReviewResult): void {
+  console.log(chalk.dim(`  approval=${result.approval}  comments=${result.comments.length}`));
+  if (result.unreviewed) {
+    console.log(chalk.yellow(`  ⚠ 부분 검토 — 변경이 커서 검토하지 못한 대상 ${result.unreviewed.length}건 (승인하지 않습니다)`));
+  }
+}
+
 /**
  * PR 작성자 == 리뷰 계정 인지 판별한다.
  * 구버전 컨텍스트에는 author 가 없으므로 필요 시 조회해 채운다.
@@ -1031,8 +1039,22 @@ export function assertReviewedTarget(result: ReviewResult, target: ReviewTarget)
  *
  * ACCESS_FAILED 의 형식도 여기서 정한다 — 저장된 옛 템플릿("정확히 ACCESS_FAILED")을
  * 쓰는 설치본도 이유를 돌려받아야 한다. 이유가 없으면 무엇이 막혔는지 알 길이 없다.
+ *
+ * "다 읽었지만 너무 커서 전부는 못 본다" 도 여기서 받는다 (`unreviewed`). 예전엔 이 경우의
+ * 출구가 ACCESS_FAILED 하나라, causal-spacetime#120(23MB · 530파일 · 432,970줄)은 첨부를
+ * Python 으로 끝까지 읽고도 "접근 권한 문제가 아닌 검토 범위의 한계" 를 ACCESS_FAILED 로
+ * 세 번 답했다 — 같은 대상에는 매번 같은 답이라 자동 재시도는 한도만 썼다.
+ *
+ * 앞 라운드가 못 본 범위(`ctx.unreviewed`)도 여기서 다시 맡긴다. 대화가 바뀌면 그 목록이
+ * 대화에 없고, 후속 라운드는 "반영 여부와 새 변경" 을 중심으로 보므로 안 본 파일을 본
+ * 것으로 치고 approve 할 수 있다 (#70 리뷰).
  */
 export function bindPromptTarget(prompt: string, ctx: PRContext, target: ReviewTarget, diff: string): string {
+  const carried = ctx.unreviewed?.length
+    ? '\n이전 라운드에서 검토하지 못한 범위입니다. 아직 어느 라운드도 검토하지 않았으니 고정 diff에 남아 있으면 ' +
+      '이번에 검토하고, 이번에도 못 보면 unreviewed에 다시 적으세요:\n' +
+      ctx.unreviewed.map(u => `- ${u}\n`).join('')
+    : '';
   return `${prompt}\n\n## 고정된 검토 대상 (필수)\n` +
     `head SHA: ${target.headSha}\nmerge-base SHA: ${target.mergeBaseSha}\n` +
     '현재 PR의 변경 가능한 diff 대신 아래 고정 diff를 검토하세요. 추가 파일도 다음 커밋 URL에서만 읽으세요:\n' +
@@ -1047,6 +1069,15 @@ export function bindPromptTarget(prompt: string, ctx: PRContext, target: ReviewT
     '(2) 그때 실제로 받은 오류 문구·도구 출력을 그대로 적으세요. 열려고 한 대상이 여럿이면 각각 적으세요. ' +
     '추측한 원인은 적지 말고 관측한 결과만 적으세요. ' +
     '예: "ACCESS_FAILED: https://github.com/o/r/pull/1 — 404 Not Found; 첨부 review-diff-….txt — 읽기 성공"\n' +
+    '\n## 검토 범위 (변경이 너무 클 때)\n' +
+    'ACCESS_FAILED는 고정 diff나 첨부를 열지 못했거나 끝까지 읽지 못했을 때만 씁니다. ' +
+    '다 읽었지만 변경이 너무 커서 전부 검토할 수 없으면 ACCESS_FAILED 대신 검토한 범위의 리뷰를 출력하세요.\n' +
+    '- 실행 코드·테스트·설정을 먼저, 문서를 그다음으로, 할 수 있는 만큼 검토하고 그 범위에서 지적하세요.\n' +
+    '- 검토하지 못한 파일·경로를 결과 JSON의 "unreviewed" 문자열 배열에 적으세요. 많으면 경로 패턴으로 묶으세요 ' +
+    '(예: "docs/results/**/*.json — 결과 데이터 110개").\n' +
+    '- 잠금 파일처럼 원래 줄 단위로 검토하지 않는 생성 파일은 unreviewed에 넣지 말고 그 판단을 summary에 적으세요.\n' +
+    '- unreviewed가 비어 있지 않으면 approval을 approve로 하지 마세요. 전부 검토했으면 unreviewed를 빼세요.\n' +
+    carried +
     `\n<review-diff>\n${diff}\n</review-diff>`;
 }
 
@@ -1210,7 +1241,9 @@ async function askChatGPT(
   const marker = templateMarker ?? `Review request: ${ctx.owner}/${ctx.repo}#${ctx.prNumber} round ${round}`;
   const prompt = bindPromptTarget(buildPrompt(cfg, ctx, round, instructions, continued), ctx, target,
     attachment ? `고정 diff 전문은 첨부 파일 ${attachment.name}에 있습니다 (${attachment.buffer.length}바이트).\n`
-      + '첨부 파일 전체를 읽고 검토하세요. 일부만 읽거나 첨부에 접근할 수 없으면 위 형식의 ACCESS_FAILED로 응답하세요.' : diff)
+      + '첨부 파일을 끝까지 읽으세요 — 파일 보기 도구가 내용을 잘라 보여 주면 Python 등으로 전체를 읽으세요. '
+      + '첨부를 열 수 없거나 끝까지 읽지 못했으면 위 형식의 ACCESS_FAILED로, 다 읽었지만 너무 커서 전부 검토할 수 없으면 '
+      + '위 "검토 범위" 규칙대로 응답하세요.' : diff)
     + (templateMarker ? '' : `\n\n${marker}`);
 
   // 전송하는 순간 프롬프트는 대화에 남는다. 이후 파싱·게시가 실패해 ctx.round 가
@@ -1290,7 +1323,7 @@ export async function runRound(
       const result = parseGPTResponse(raw);
       if (!assertReviewable(result)) return 'failed';
       assertReviewedTarget(result, target);
-      console.log(chalk.dim(`  approval=${result.approval}  comments=${result.comments.length}`));
+      logVerdict(result);
       progress.phase('posting');
       await postReviewToGitHub(ctx.owner, ctx.repo, ctx.prNumber, result, {
         dryRun: true,
@@ -1340,7 +1373,7 @@ export async function runRound(
       );
     }
     assertReviewedTarget(result, reviewed);
-    console.log(chalk.dim(`  approval=${result.approval}  comments=${result.comments.length}`));
+    logVerdict(result);
 
     progress.phase('posting');
     if (!ctx.pendingReview) {
@@ -1393,10 +1426,11 @@ export async function runRound(
     const converged = result.approval === 'approve';
     const completed = structuredClone(ctx);
     fire(completed, converged ? 'POSTED_CLEAN' : 'POSTED_COMMENTS', {
-      note: post.posted
+      note: (post.posted
         ? `${round}차 완료: 코멘트 ${n}개, approval=${result.approval}` +
           (post.duplicates > 0 ? ` (중복 ${post.duplicates}개 제외)` : '')
-        : `${round}차 완료: 전부 이미 지적한 내용(${post.duplicates}개) — 게시하지 않음`,
+        : `${round}차 완료: 전부 이미 지적한 내용(${post.duplicates}개) — 게시하지 않음`) +
+        (result.unreviewed ? ` · 부분 검토(미검토 ${result.unreviewed.length}건)` : ''),
       patch: {
         round,
         requestedCount: ctx.requestedCount + n,
@@ -1407,6 +1441,8 @@ export async function runRound(
         lastError: undefined,
         // 게시 전 열린 스레드와 이번 리뷰의 스레드만 기다린다.
         awaitedThreadIds: ctx.awaitedThreadIds,
+        // 못 본 범위는 다음 라운드가 맡는다 — 전부 본 라운드면 지워진다.
+        unreviewed: result.unreviewed,
       },
     });
     // 수렴하면 대화를 놓아준다 — 새 커밋으로 재개될 때는 새 대화에서 시작한다
