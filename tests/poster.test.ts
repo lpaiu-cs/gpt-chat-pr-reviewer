@@ -70,6 +70,16 @@ test('buildReviewBody: 부분 검토는 판정 바로 밑에 밝히고, 못 본 
   assert.doesNotMatch(buildReviewBody(review, { round: 1 }), /부분 검토|검토하지 못한 범위/);
 });
 
+test('buildReviewBody: 부분 검토의 comment 는 "개선 제안" 이 아니라 승인 보류다', () => {
+  const unreviewed = ['data/**/*.json — 결과 데이터'];
+  const partial = buildReviewBody({ ...review, approval: 'comment', unreviewed }, { round: 10 });
+  assert.match(partial, /\*\*판정: 💬 comment — 승인 보류\*\*/);
+  assert.doesNotMatch(partial, /개선 제안/, '지적이 없어도 이 판정이 된다 — 제안이 있다고 말하면 본문과 어긋난다');
+  // 다 본 리뷰의 comment 와, 부분 검토라도 다른 판정은 그대로다
+  assert.match(buildReviewBody({ ...review, approval: 'comment' }), /\*\*판정: 💬 comment — 개선 제안\*\*/);
+  assert.match(buildReviewBody({ ...review, unreviewed }), /\*\*판정: 🔧 request_changes — 수정 필요\*\*/);
+});
+
 test('buildReviewBody: 답을 만든 모델·추론 강도를 표기하고, 모르면 생략한다', () => {
   assert.match(buildReviewBody(review, { round: 1, reasoning: 'Latest · Pro (5/5)' }), /추론 모델: Latest · Pro \(5\/5\)/);
   assert.doesNotMatch(buildReviewBody(review, { round: 1 }), /추론 모델/);

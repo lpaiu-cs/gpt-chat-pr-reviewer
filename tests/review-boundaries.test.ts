@@ -390,6 +390,7 @@ test('다 못 본 리뷰는 approve 로 답해도 승인·수렴하지 않고 �
   };
   assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'posted');
   assert.equal(f.posts[0].event, 'COMMENT', '본 적 없는 변경에 APPROVE 가 달리면 안 된다');
+  assert.match(f.posts[0].body, /\*\*판정: 💬 comment — 승인 보류\*\*/);
   assert.match(f.posts[0].body, /\*\*부분 검토\*\*/);
   assert.match(f.posts[0].body, /- docs\/results\/\*\*\/\*\.json — 결과 데이터 110개/);
   assert.equal(f.ctx.state, 'AWAITING_AUTHOR', '부분 검토로 CONVERGED 가 되면 안 된다');

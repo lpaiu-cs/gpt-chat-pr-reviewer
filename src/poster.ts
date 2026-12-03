@@ -51,6 +51,17 @@ const VERDICT_LABEL: Record<string, string> = {
   comment: '💬 comment — 개선 제안',
 };
 
+/**
+ * 부분 검토의 comment 는 "개선 제안" 이 아니라 **승인 보류**다. 다 못 본 리뷰는 approve 를
+ * 할 수 없어서 comment 가 될 뿐, 지적이 하나도 없어도 이 판정이 된다 — "개선 제안" 을 붙이면
+ * 제안이 없는 본문과 어긋난다 (10차까지 수렴한 PR 이 지적 0건으로 "개선 제안" 을 받았다).
+ * 보류한 이유는 바로 밑의 부분 검토 안내가 말한다.
+ */
+function verdictLabel(review: ReviewResult): string {
+  if (review.unreviewed?.length && review.approval === 'comment') return '💬 comment — 승인 보류';
+  return VERDICT_LABEL[review.approval] ?? review.approval;
+}
+
 // ── 중복 게시 방어 ──────────────────────────────────────────
 
 /**
@@ -179,7 +190,7 @@ export function buildReviewBody(
   }
   body += `\n\n${BOT_DISCLAIMER}`;
   if (opts.reasoning) body += `\n\n추론 모델: ${opts.reasoning}`;
-  body += `\n\n**판정: ${VERDICT_LABEL[review.approval] ?? review.approval}**`;
+  body += `\n\n**판정: ${verdictLabel(review)}**`;
   // 판정 바로 밑에 둔다 — 판정만 읽고 변경 전체를 본 리뷰로 받아들이지 않게.
   if (unreviewed.length > 0) {
     body += '\n\n**부분 검토** — 변경이 커서 일부를 검토하지 못했습니다 (아래 목록). 이 리뷰는 변경 전체에 대한 승인이 아닙니다.';
