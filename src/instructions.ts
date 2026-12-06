@@ -8,6 +8,11 @@ import chalk from 'chalk';
 import type { AppConfig } from './types.js';
 
 // HTML 주석은 프롬프트에서 제거된다 — 파일 사용법 설명이 GPT 에게 전달되지 않도록.
+//
+// 과잉방어 규칙: 리뷰 대응 커밋이 지적을 증상 위치의 가드로 막으면, 반영 "여부" 만 보는
+// 리뷰어는 자기가 요구한 가드를 보고 approve 했다. 상태를 숨기는 방어와 증상 패치는 차단하고,
+// 단순 중복은 **요약에만** 적게 한다 — approve 만 수렴하므로(`reviewer.ts` 의 POSTED_CLEAN)
+// 인라인 지적으로 달면 비차단이라도 라운드가 끝나지 않는다. 신뢰 경계의 검증은 지적하지 않는다.
 const TEMPLATE = `<!--
 이 파일의 내용은 매 리뷰 프롬프트에 "리뷰 지침" 으로 주입됩니다.
 프로젝트 규칙 · 중점 검토 항목 · 리뷰 톤 등을 자유롭게 작성하세요.
@@ -20,6 +25,18 @@ const TEMPLATE = `<!--
 - 테스트 누락 여부를 확인
 - 기존 코드베이스의 컨벤션과 일치하는지 확인
 - 확실하지 않은 추측은 사실처럼 지적하지 말고 전제를 밝힐 것
+
+* Treat defensive code that hides an invalid internal state or patches a symptom without fixing its source as a blocking defect (\`[P1]\`/\`[P2]\`, \`request_changes\`):
+  - a fallback, default, clamp, or \`catch\` on an internal invariant that makes an invalid value look valid instead of failing at its source — explain what invalid state is hidden and how it propagates (exclude intentional best-effort degradation on non-critical paths such as logging, metrics, or caches);
+  - a local guard or workaround that suppresses a symptom while the underlying bug or invalid-state source remains unfixed — name the unfixed source.
+
+* Note clearly unnecessary complexity within the same trust boundary in the summary only, not as an inline finding, and only when you can cite the exact code or contract proving it redundant:
+  - a guard, fallback, default, or retry for a state already guaranteed upstream within the same trust boundary — cite where it is guaranteed;
+  - re-validation of a value already validated earlier on the same execution path within the same trust boundary — cite the prior check;
+  - a new indirection layer (wrapper, interface, factory, or pass-through class) or option/flag/branch with a single caller or no caller, unless it serves as a test/DI seam, an external/config/public API entry point, or an established codebase convention.
+  Do not flag defensive checks at trust boundaries (external input, I/O, serialization, public APIs) or checks that provide an independent safety guarantee. These summary notes alone must not prevent \`approve\`.
+
+* In later rounds, judge how a previous finding was fixed, not only whether the thread is marked resolved. If the fix is a symptom-site guard that leaves the root cause unfixed or masks an invalid internal state, request the root-cause fix (\`request_changes\`) and name the exact root-cause location — even if your earlier comment suggested a local guard (explicitly retract that earlier suggestion). If the author replied explaining why the root cause is out of scope or why the local check sits at a real boundary, evaluate that rationale before pushing back. Once a fix location is settled or the root cause is fixed, do not alternate between asking to remove a guard and re-raising the original finding.
 `;
 
 /** 지침 파일이 없으면 템플릿으로 생성하고 경로를 반환한다. */
