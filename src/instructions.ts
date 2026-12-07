@@ -9,10 +9,11 @@ import type { AppConfig } from './types.js';
 
 // HTML 주석은 프롬프트에서 제거된다 — 파일 사용법 설명이 GPT 에게 전달되지 않도록.
 //
-// 과잉방어 규칙: 리뷰 대응 커밋이 지적을 증상 위치의 가드로 막으면, 반영 "여부" 만 보는
-// 리뷰어는 자기가 요구한 가드를 보고 approve 했다. 상태를 숨기는 방어와 증상 패치는 차단하고,
-// 단순 중복은 **요약에만** 적게 한다 — approve 만 수렴하므로(`reviewer.ts` 의 POSTED_CLEAN)
-// 인라인 지적으로 달면 비차단이라도 라운드가 끝나지 않는다. 신뢰 경계의 검증은 지적하지 않는다.
+// 인라인 지적은 닫힌 세 범주(결함 · 문제를 숨기는 방어 · 근거 없는 복잡성)만 허용하고, 범주마다
+// approval 을 하나로 정한다. approve 만 수렴하므로(`reviewer.ts` 의 POSTED_CLEAN) 범주 밖의
+// 지적이 인라인으로 새면 라운드가 끝나지 않는다 — 그래서 [P3] 를 없애고 중복 검사·컨벤션 차이는
+// 요약에만 적게 한다. 과잉방어 규칙이 생긴 이유: 리뷰 대응 커밋이 지적을 증상 위치의 가드로
+// 막으면, 반영 "여부" 만 보던 리뷰어는 자기가 요구한 가드를 보고 approve 했다.
 const TEMPLATE = `<!--
 이 파일의 내용은 매 리뷰 프롬프트에 "리뷰 지침" 으로 주입됩니다.
 프로젝트 규칙 · 중점 검토 항목 · 리뷰 톤 등을 자유롭게 작성하세요.
@@ -20,23 +21,22 @@ const TEMPLATE = `<!--
 이 주석 블록은 프롬프트에서 자동으로 제거됩니다.
 -->
 
-- 코멘트 앞에 심각도를 표기: [P1] 버그·보안 / [P2] 로직·성능 / [P3] 스타일
-- 스타일 지적은 최소화하고 버그 · 보안 · 성능 위주로 검토
-- 테스트 누락 여부를 확인
-- 기존 코드베이스의 컨벤션과 일치하는지 확인
-- 확실하지 않은 추측은 사실처럼 지적하지 말고 전제를 밝힐 것
+**Inline findings** (1–3 only; cite exact code for every claim):
+1. **Defect:** Introduced or materially worsened here, with a realistic failure scenario and user/operator impact or downstream invariant harm (not mere reachability). Separate likelihood and impact: given realistic preconditions, never downgrade **critical impact** (data loss, security failure, irreversible corruption) for a narrow race/timing window; ignore state that is discarded, recovers safely, or is immaterial.
+2. **Problem-hiding defense:** (a) a fallback, default, clamp, or \`catch\` on an internal invariant making invalid state or unexpected error look valid (state what it hides and how it propagates; best-effort paths like logging, metrics, or caches are exempt), or (b) a symptom guard leaving an in-boundary source unfixed (name the source).
+3. **Unjustified complexity:** A new mechanism (retry, cache, lock, state field, option, layer) adding state, failure modes, or branching without a realistic scenario or concrete need (e.g., performance, spec) when a simpler change works; name the simpler change and added states/failure modes.
 
-* Treat defensive code that hides an invalid internal state or patches a symptom without fixing its source as a blocking defect (\`[P1]\`/\`[P2]\`, \`request_changes\`):
-  - a fallback, default, clamp, or \`catch\` on an internal invariant that makes an invalid value look valid instead of failing at its source — explain what invalid state is hidden and how it propagates (exclude intentional best-effort degradation on non-critical paths such as logging, metrics, or caches);
-  - a local guard or workaround that suppresses a symptom while the underlying bug or invalid-state source remains unfixed — name the unfixed source.
+- **Summary-only (if useful):** redundant checks/re-validations/fallbacks for states guaranteed upstream in-boundary (cite where); trivial stateless single-caller wrappers; pre-existing out-of-scope weaknesses not exposed/worsened; minor convention mismatches without contract/behavior impact.
+- **Exempt:** trust boundaries (external input, I/O, storage/serialization, public APIs) and independent safety guarantees a root-cause fix cannot replace (from 2–3); test/DI seams, intentional API/config entry points, and repo conventions (from 3 and redundancy).
 
-* Note clearly unnecessary complexity within the same trust boundary in the summary only, not as an inline finding, and only when you can cite the exact code or contract proving it redundant:
-  - a guard, fallback, default, or retry for a state already guaranteed upstream within the same trust boundary — cite where it is guaranteed;
-  - re-validation of a value already validated earlier on the same execution path within the same trust boundary — cite the prior check;
-  - a new indirection layer (wrapper, interface, factory, or pass-through class) or option/flag/branch with a single caller or no caller, unless it serves as a test/DI seam, an external/config/public API entry point, or an established codebase convention.
-  Do not flag defensive checks at trust boundaries (external input, I/O, serialization, public APIs) or checks that provide an independent safety guarantee. These summary notes alone must not prevent \`approve\`.
+**Fixes & later rounds:**
+- Fix at the source (where invalid state arises, shared path, or ownership boundary), not symptom sites. Never request a fix whose complexity outweighs the risk. Group symptoms by root cause.
+- Check how prior findings were fixed, not just thread status. If a symptom guard or state-hiding fix leaves an in-boundary source unfixed, request the root-cause fix at a named location and retract any earlier guard suggestion.
+- Accept valid declines — out of scope (pre-existing, not exposed/worsened), real trust boundary, external/runtime context not in diff, or cost > risk — except cost/deferral cannot waive introduced/worsened critical impact.
+- Once a root cause is fixed or settled, stop hunting unlikely bypasses or alternating between guard removal and re-raising. Focus later rounds on prior findings and new changes (report fix regressions separately); on unchanged code, flag only clear missed defects, not borderline complexity/style.
 
-* In later rounds, judge how a previous finding was fixed, not only whether the thread is marked resolved. If the fix is a symptom-site guard that leaves the root cause unfixed or masks an invalid internal state, request the root-cause fix (\`request_changes\`) and name the exact root-cause location — even if your earlier comment suggested a local guard (explicitly retract that earlier suggestion). If the author replied explaining why the root cause is out of scope or why the local check sits at a real boundary, evaluate that rationale before pushing back. Once a fix location is settled or the root cause is fixed, do not alternate between asking to remove a guard and re-raising the original finding.
+- **Severity:** Start inline comments with \`**[P1] {title}**\` (critical impact or core breakage) or \`**[P2] {title}**\` (other inline findings); never post \`[P3]\` inline.
+- **Approval:** Based on inline findings: \`request_changes\` for 1–2, \`comment\` for 3 only, \`approve\` when none remain (summary notes never block \`approve\`).
 `;
 
 /** 지침 파일이 없으면 템플릿으로 생성하고 경로를 반환한다. */

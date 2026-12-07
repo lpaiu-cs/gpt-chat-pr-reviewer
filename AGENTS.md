@@ -695,10 +695,12 @@ npm run daemon -- ensure    # 스킬이 쓰는 클라이언트 (직접 쓸 일�
 - `pr-review.config.json` — `init` 으로 생성. ChatGPT DOM 변경 시 `selectors` 오버라이드.
   `watch.include` 에 감시 범위를 적는다 (비면 `watchRepos` 폴백).
 - `instructions.md` — 맞춤 리뷰 지침. 매 프롬프트의 `{{instructions}}` 에 주입됨.
-  `init` 이 만드는 기본 지침(`instructions.ts` 의 `TEMPLATE`)에는 과잉방어 규칙이 들어 있다 —
-  상태를 숨기는 방어·증상 패치는 차단하고, 단순 중복은 **요약에만** 적는다. `approve` 만
-  수렴하므로 인라인으로 달면 비차단 지적이라도 라운드가 끝나지 않는다. 이미 있는 파일은
-  덮어쓰지 않으므로 기존 설치본에는 들어가지 않는다.
+  `init` 이 만드는 기본 지침(`instructions.ts` 의 `TEMPLATE`)은 인라인 지적을 닫힌 세 범주로만
+  허용한다 — 결함·문제를 숨기는 방어는 `request_changes`, 근거 없는 복잡성만 있으면 `comment`,
+  없으면 `approve`. `approve` 만 수렴하므로 범주 밖 지적(중복 검사·컨벤션 차이·`[P3]`)이 인라인으로
+  새면 라운드가 끝나지 않는다 — 그런 것은 요약에만 적는다. 2차 이후 라운드는 이전 지적과 새 변경만
+  보고, 바뀌지 않은 코드에는 명백한 결함만 지적한다. 이미 있는 파일은 덮어쓰지 않으므로 기존
+  설치본에는 들어가지 않는다.
 
 ## gh 실행 (Windows 콘솔 깜빡임)
 
