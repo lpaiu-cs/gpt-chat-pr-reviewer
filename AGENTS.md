@@ -47,7 +47,7 @@ scripts/
   install-skills.mjs— skills/ → 에이전트 skills 디렉터리 복사 (경로 치환)
 skills/
   gpt-chat-pr-review/— 리뷰 요청·대기 스킬
-  gpt-chat-pr-watch/ — 상태 추적·알림 스킬 (브라우저·쿼터 없음)
+  gpt-chat-pr-watch/ — PR 상태 추적과 게시된 리뷰 대응
 ```
 
 ## 상태 머신
@@ -417,8 +417,8 @@ dataDir·브라우저를 다투게 되고, 결국 각자가 데몬에 붙는 얇
 
 그래서 넓히는 일은 사람이 한다 (대시보드 · 설정 파일). 클라이언트가 쓰는 것은
 **좁히는 쪽**(`skip-add` — PR 단위)과 **PR 단위 지목**(`review-now`)뿐이고,
-범위 밖 PR 은 그 사실을 알리고 멈춘다. `gpt-chat-pr-watch` 는 그 결과 완전히 읽기
-전용이 됐다. 부트스트랩용 `watch --include` 씨앗도 같이 걷어냈다 — 넓히는
+범위 밖 PR 은 그 사실을 알리고 멈춘다. `gpt-chat-pr-watch` 는 데몬에 대해 읽기
+전용이다. 부트스트랩용 `watch --include` 씨앗도 같이 걷어냈다 — 넓히는
 경로가 없으면 씨앗도 필요 없다.
 
 데몬 발견은 `data/daemon.json`(주소 안내) → 실패 시 기본 포트 주변 탐색이다.
@@ -531,7 +531,7 @@ start 에서는 UI 가 브라우저 기동보다 먼저 열려(로그인 안내�
 ## 핵심 흐름
 
 CLI 데몬 실행의 기본 이름은 `serve`다 (`watch`는 호환 별칭).
-`gpt-chat-pr-watch` 스킬은 읽기 전용 관측, `gpt-chat-pr-review` 스킬은 리뷰 요청이다.
+`gpt-chat-pr-watch` 스킬은 상태 추적과 게시된 리뷰 대응, `gpt-chat-pr-review` 스킬은 리뷰 요청이다.
 백그라운드 기동은 `npm run daemon -- ensure`, 포그라운드 기동은 `npm run dev -- serve --ui`다.
 사람용 `serve -b`/`--background`는 기존 `ensure --json`에 위임한 뒤 실제 UI 주소를 연다.
 `serve`는 대시보드·자동 열기가 기본이며 `--no-open`으로 자동 열기만 끈다.
