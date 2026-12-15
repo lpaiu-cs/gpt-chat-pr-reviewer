@@ -384,6 +384,8 @@ export interface AppConfig {
    * 겹치면 진행 중인 라운드의 상태를 덮어쓴다.
    */
   maxConcurrentReviews: number;
+  /** 대화마다 전송 전에 확인하는 추론 강도 표시명. */
+  reasoningLevel: string;
   /** watch 모드 폴링 간격 (ms) */
   watchIntervalMs: number;
   /**

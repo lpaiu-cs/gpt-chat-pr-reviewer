@@ -7,6 +7,7 @@
 
 import { chromium, errors, type BrowserContext, type Locator, type Page } from 'playwright';
 import chalk from 'chalk';
+import { isInstant, selectReasoning } from './reasoning.js';
 import { progress } from './progress.js';
 import type { AppConfig } from './types.js';
 import { chatgptProjectId, validateProjectUrl, requireProjectUrl } from './config.js';
@@ -795,6 +796,7 @@ export class ChatGPTDriver {
     if (!ctx) throw new Error('Browser not launched — call launch() first');
     const child = new ChatGPTDriver(this.cfg);
     child.ctx = ctx;
+    child.reasoning = this.reasoning;
     child.owned = false;
     child.turn = this.turn; // 차례는 탭이 아니라 브라우저 단위다
     child.page = await ctx.newPage();
@@ -1168,6 +1170,7 @@ export class ChatGPTDriver {
     prompt: string,
     onSent?: (conversationUrl: string | null, reasoning: string, askedBefore: string | null) => void,
     attachment?: PromptAttachment,
+    beforeSend?: () => void,
   ): Promise<string> {
     const p = this.requirePage();
 
@@ -1194,9 +1197,24 @@ export class ChatGPTDriver {
       && !(await this.clearOwnDraft(input))) {
       throw new Error('입력창에 작성 중인 내용 또는 첨부가 있습니다 — 기존 초안을 보존합니다.');
     }
-    const reasoning = await this.inputStep('추론 강도 최대', () => this.maximizeReasoning(p, composer).catch((cause) => {
-      throw new Error(`추론 강도를 최대로 맞추지 못했습니다 — 전송하지 않습니다: ${String(cause?.message ?? cause).split('\n')[0]}`, { cause });
-    }), false);
+    const requested = this.cfg.reasoningLevel;
+    if (isInstant(requested)) throw new Error('Instant로는 리뷰를 전송하지 않습니다. 다른 추론 강도를 선택하세요.');
+    const reasoning = await this.inputStep(`추론 강도 ${requested}`, async () => {
+      try {
+        const continuing = !!parseConversationUrl(p.url());
+        const { levels, label, usedCurrent } = await selectReasoning(p, composer, requested, {
+          known: this.reasoning.levels, continuing,
+        });
+        // 대화마다 모델과 단계 수가 다르므로 대화별 목록이 대시보드와 다른 탭을 바꾸면 안 된다.
+        if (!continuing) this.reasoning.levels = levels;
+        if (!label) throw new Error(`선택 가능: ${levels.join(', ')}`);
+        if (usedCurrent) console.log(chalk.yellow(`  ⚠ ${requested} 사용 불가 — 기존 대화의 ${label}로 진행합니다.`));
+        return label;
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause);
+        throw new Error(`추론 강도를 ${requested}로 맞추지 못했습니다 — 전송하지 않습니다: ${reason.split('\n')[0]}`, { cause });
+      }
+    }, false);
     console.log(chalk.dim(`  추론: ${reasoning}`));
     try {
       if (attachment) {
@@ -1224,6 +1242,8 @@ export class ChatGPTDriver {
       // 이번 라운드의 생성만 근거로 쓴다.
       this.sawGeneration = false;
       this.assertProjectPage(p);
+      await selectReasoning(p, composer, requested, { verify: reasoning });
+      beforeSend?.();
       await this.inputStep('전송 버튼', () => this.clickSend(p));
       if (!(await this.inputStep('전송 확인', () => this.verifyPromptSent(p, input, lastUserBefore, beforeUserCount)))) {
         throw new Error('프롬프트가 전송되지 않았습니다 — 입력창·전송 버튼 상태를 확인하세요');
@@ -1503,41 +1523,25 @@ export class ChatGPTDriver {
       ? conv.current_node : null;
   }
 
-  /** 타임아웃으로 입력을 겹쳐 실행하지 않는다. 느린 호출은 경고만 남긴다. */
-  /**
-   * 추론 강도를 최대로 올리고 표기용 이름을 돌려준다 (예: "Latest · Pro (5/5)").
-   *
-   * 개편 화면의 기본값은 추론 없는 Instant 였다 — 개편 뒤 51,012자 diff 가 20초 만에
-   * approve 로 게시됐다 (개편 전 150~1,084초). 모델은 대화마다 기억돼 이어 쓰는 대화는
-   * 만든 때의 설정으로 돌아가므로 **전송마다** 맞춘다. 못 맞추면 호출부가 보내지 않는다.
-   */
-  private async maximizeReasoning(p: Page, composer: Locator): Promise<string> {
-    await composer.getByRole('button', { name: 'Select ChatGPT model', exact: true }).click({ timeout: 10_000 });
-    const menu = p.locator('[role="menu"][data-state="open"]').filter({ has: p.locator('[data-reasoning-slider]') });
+  // 탭마다 메뉴는 다르지만 계정별로 탐색한 위치 힌트는 공유한다.
+  private reasoning = { levels: [] as string[] };
+
+  get reasoningLevels(): string[] { return this.reasoning.levels; }
+
+  async discoverReasoning(): Promise<string[]> {
+    const page = this.requirePage();
+    this.assertProjectPage(page);
+    const composer = page.locator(this.cfg.selectors.textInput).first().locator('xpath=ancestor::form[1]');
+    this.reasoning.levels = [];
     try {
-      const power = menu.locator('[data-reasoning-slider]');
-      const slider = menu.locator('[role="slider"]');
-      await power.focus({ timeout: 5_000 });
-      const value = async (attr: string) => Number(await slider.getAttribute(attr, { timeout: 5_000 }));
-      const max = await value('aria-valuemax');
-      for (let step = 0; step <= max; step++) {
-        const now = await value('aria-valuenow');
-        if (now >= max) break;
-        await p.keyboard.press('ArrowRight');
-        for (let t = 0; t < 20 && await value('aria-valuenow') === now; t++) await p.waitForTimeout(100);
-      }
-      const now = await value('aria-valuenow');
-      if (!(max > 0) || now !== max) throw new Error(`슬라이더 ${now}/${max}`);
-      const [desc] = await power.evaluate((el) => (el.getAttribute('aria-describedby') ?? '').split(/\s+/)
-        .map((id) => document.getElementById(id)?.textContent?.trim() ?? ''));
-      const level = /^(.+?), (\d+) of (\d+)/.exec(desc ?? '');
-      const checked = menu.locator('[role="menuitemradio"][aria-checked="true"]');
-      const model = (await checked.count()) ? (await checked.first().textContent())?.trim() : '';
-      const label = level ? `${level[1]} (${level[2]}/${level[3]})` : `${now + 1}/${max + 1}`;
-      return model ? `${model} · ${label}` : label;
-    } finally {
-      if (await menu.count()) await p.keyboard.press('Escape');
+      const { levels, label } = await selectReasoning(page, composer, this.cfg.reasoningLevel);
+      this.reasoning.levels = levels;
+      console.log(chalk.dim(`  프로젝트 추론 강도: ${levels.join(' / ')}`));
+      if (!label) console.log(chalk.yellow(`  ⚠ ${this.cfg.reasoningLevel} 사용 불가 — 대시보드에서 추론 강도를 선택하세요.`));
+    } catch (e) {
+      console.log(chalk.yellow(`  ⚠ 추론 강도 탐색 실패 — 전송 전에 다시 확인합니다: ${String(e).split('\n')[0]}`));
     }
+    return this.reasoning.levels;
   }
 
   /**
@@ -1566,6 +1570,7 @@ export class ChatGPTDriver {
     return !after.text && after.files.length === 0;
   }
 
+  /** 타임아웃으로 입력을 겹쳐 실행하지 않는다. 느린 호출은 경고만 남긴다. */
   private async inputStep<T>(label: string, action: () => Promise<T>, reportCompletion = true): Promise<T> {
     const since = Date.now();
     const timer = setTimeout(() => console.log(chalk.yellow(`  ⚠ ${label} 10초째 진행 중`)), 10_000);

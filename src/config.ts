@@ -80,6 +80,7 @@ const DEFAULT_CONFIG: AppConfig = {
   maxTurnsPerConversation: 10,
   // 순차 처리 (ChatGPT 한도를 아껴 쓴다). 2·5·0(제한 없음) 으로 올릴 수 있다.
   maxConcurrentReviews: 1,
+  reasoningLevel: 'Extra High',
   watchIntervalMs: 10_000, // 10초 — 스캔 1회 = 레포당 1 point 이므로 부담이 없다
   // 레포 20개면 10초 주기 probe 가 시간당 7,200 point 로 한도(5,000)를 넘는다.
   // resolve 를 기다리는 레포만 10초로 두고 나머지는 이 주기로 늦춘다.
@@ -138,6 +139,9 @@ export function loadConfig(configPath?: string): AppConfig {
       );
     }
     validateProjectUrl(user.chatgptProjectUrl);
+    if (user.reasoningLevel !== undefined && (typeof user.reasoningLevel !== 'string' || !user.reasoningLevel.trim())) {
+      throw new Error('reasoningLevel에는 추론 강도 이름을 지정하세요.');
+    }
     if (user.accountSwitchPending != null &&
         (typeof user.accountSwitchPending !== 'object' ||
          typeof user.accountSwitchPending.previousUser !== 'string' || !user.accountSwitchPending.previousUser)) {
@@ -149,6 +153,7 @@ export function loadConfig(configPath?: string): AppConfig {
     return {
       ...DEFAULT_CONFIG,
       ...user,
+      reasoningLevel: user.reasoningLevel?.trim() ?? DEFAULT_CONFIG.reasoningLevel,
       selectors: { ...DEFAULT_SELECTORS, ...(user.selectors ?? {}) },
     };
   }

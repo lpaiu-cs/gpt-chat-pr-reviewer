@@ -69,7 +69,9 @@ async function fixture(fn: (f: {
   syncBuiltinESMExports();
   const driver = {
     ensureAlive: async () => false, startNewChat: async () => {}, withTurn: (fn: () => Promise<unknown>) => fn(),
-    sendAndCollect: async (prompt: string, onSent: (url: string, reasoning: string, askedBefore: string | null) => void, attachment?: PromptAttachment) => {
+    sendAndCollect: async (prompt: string, onSent: (url: string, reasoning: string, askedBefore: string | null) => void,
+      attachment?: PromptAttachment, beforeSend?: () => void) => {
+      beforeSend?.();
       controls.prompts.push(prompt);
       controls.attachments.push(attachment);
       onSent('https://chatgpt.com/c/fixture', 'Latest · Pro (5/5)', 'q-before');
@@ -143,6 +145,27 @@ test('답글을 단 뒤 push 한 라운드도 같은 계정의 그 답글을 프
   await runRound(f.cfg, f.driver, f.ctx);
   assert.match(f.controls.prompts[1], /작성자 답변: 반영하지 않습니다\(reject\)\. 호출부가 이미 막습니다\./);
   assert.match(f.controls.prompts[1], /반영을 거절\(reject\)한 답변이면 그 이유를 평가하세요/);
+}));
+
+test('모델 설정 실패는 대화와 누적 횟수를 보존하고 같은 대화에서 재시도한다', async () => fixture(async f => {
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'posted');
+  const url = f.ctx.conversationUrl;
+  f.ctx.state = 'REVIEW_DUE';
+  f.driver.resumeChat = async target => target === url;
+  f.driver.startNewChat = async () => assert.fail('모델 선택 때문에 대화를 바꾸면 안 된다');
+  const send = f.driver.sendAndCollect.bind(f.driver);
+  f.driver.sendAndCollect = async () => { throw new Error('추론 강도 확인 실패'); };
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'failed');
+  assert.equal(f.ctx.conversationUrl, url);
+  assert.equal(f.ctx.conversationTurns, 1);
+  assert.equal(f.controls.prompts.length, 1);
+  applySyncEvents(f.cfg, f.ctx, { status: 'OPEN', headSha: head, baseRef: 'main' });
+  f.driver.sendAndCollect = send;
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'posted');
+  assert.equal(f.ctx.conversationUrl, url);
+  assert.equal(f.ctx.conversationTurns, 2);
+  assert.match(f.controls.prompts[1], /위 대화를 참조/);
+  assert.equal(f.posts.length, 2);
 }));
 
 test('사용자 템플릿에 라운드 마커가 없어도 실제 전송한 식별자로 회수한다', async () => fixture(async f => {

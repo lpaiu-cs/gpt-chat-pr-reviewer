@@ -5,6 +5,12 @@ import { parseIntent } from '../src/ui/server.js';
 import { ChatGPTDriver } from '../src/chatgpt.js';
 import { loadConfig } from '../src/config.js';
 
+test('추론 강도 설정은 비어 있지 않은 이름만 받는다', () => {
+  const kind = 'reasoning-set';
+  assert.deepEqual(parseIntent({ kind, value: 'Extra High' }), { kind, value: 'Extra High' });
+  for (const value of [null, 4, '', '  ', ['Pro']]) assert.equal(typeof parseIntent({ kind, value }), 'string');
+});
+
 // ── 동시 리뷰 탭 ───────────────────────────────────────────
 //
 // 실측: 새 탭이 입력창을 15초 안에 못 띄워 PR 라운드가 실패로 기록됐고, 한 탭이

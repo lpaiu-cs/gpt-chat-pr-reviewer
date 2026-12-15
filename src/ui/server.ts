@@ -159,6 +159,9 @@ export function parseIntent(body: unknown): Intent | string {
       if (!Number.isInteger(seq) || seq < 0) return 'seq 는 0 이상의 정수여야 합니다';
       return { kind, ref: b.ref.trim(), seq };
     }
+    case 'reasoning-set':
+      if (typeof b.value !== 'string' || !b.value.trim()) return '추론 강도 이름이 필요합니다';
+      return { kind, value: b.value.trim() };
     case 'concurrency-set': {
       // **숫자가 아닌 값을 숫자로 만들지 않는다.** `Number(null)` 은 0 이고 0 은
       // "제한 없음" 이다 — 빠뜨린 필드가 가장 비싼 선택으로 조용히 승격된다.

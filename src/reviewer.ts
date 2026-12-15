@@ -1262,12 +1262,12 @@ async function askChatGPT(
       + '위 "검토 범위" 규칙대로 응답하세요.' : diff)
     + (templateMarker ? '' : `\n\n${marker}`);
 
-  // 전송하는 순간 프롬프트는 대화에 남는다. 이후 파싱·게시가 실패해 ctx.round 가
-  // 늘지 않아도 컨텍스트는 이미 소비된 상태이므로, 보내기 직전에 센다.
-  if (!opts.dryRun) {
+  // 모델 확인이나 첨부 단계에서 중단된 시도는 대화에 남지 않는다. 클릭 직전에만 센다.
+  const beforeSend = () => {
+    if (opts.dryRun) return;
     countTurn(ctx);
     saveContext(cfg, ctx);
-  }
+  };
 
   progress.phase('prompt'); // collectResponse 가 곧 'waiting' 으로 넘긴다
   let conversationUrl: string | undefined;
@@ -1283,7 +1283,7 @@ async function askChatGPT(
       ctx.pendingSend = { round, ...target, at: new Date().toISOString(), askedBefore, marker };
       saveContext(cfg, ctx);
     }
-  }, attachment);
+  }, attachment, beforeSend);
 
   const saved = saveResponse(cfg, ctx, round, raw, {
     conversationUrl,

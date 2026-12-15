@@ -27,6 +27,7 @@ import { VERSION } from './version.js';
 
 import { loadConfig, initConfig, ensureDataDir, patchConfigFile, requireProjectUrl } from './config.js';
 import { ChatGPTDriver } from './chatgpt.js';
+import { isInstant, levelName } from './reasoning.js';
 import { AccountSwitch } from './account-switch.js';
 import { parsePRInput, getPRInfo, fetchRepoProbe, takeGraphQLUsage, pollDelay } from './github.js';
 import {
@@ -110,6 +111,8 @@ async function withDriver(
       return;
     }
     console.log(chalk.dim(`  계정: ${user.email ?? user.name}`));
+    await driver.startNewChat();
+    await driver.discoverReasoning();
     await fn(driver);
   } finally {
     await driver.close();
@@ -331,6 +334,7 @@ program
       // 접근 확인이 끝나야 설정 완료다. 로그인만 됐거나 잘못된 URL이면 저장하지 않는다.
       await driver.startNewChat();
       const selected = await driver.projectEntry();
+      await driver.discoverReasoning();
       patchConfigFile({ chatgptProjectUrl: selected.url, chatgptProjectName: selected.name });
       console.log(chalk.dim(`  프로젝트: ${selected.name}\n  ${selected.url}`));
       console.log(chalk.green('\n  ✓ 설정 완료 — 로그인 프로필과 리뷰 전용 프로젝트 URL을 저장했습니다.'));
@@ -628,6 +632,9 @@ program
     const prioritized = new Set<string>();
     scope.filters ??= {};
 
+    const levels = () => accountSwitch.blocked ? [] : driver?.reasoningLevels.filter(name => !isInstant(name)) ?? [];
+    const rejectLevel = (name: string) => levels().includes(name) ? null : '현재 프로젝트에서 선택할 수 없는 추론 강도입니다.';
+    const unavailable = () => !!driver?.reasoningLevels.length && !levels().includes(levelName(cfg.reasoningLevel));
     const publishControl = (): void => {
       progress.control({
         mode: scope.mode,
@@ -639,6 +646,8 @@ program
         only: [...(scope.filters?.only ?? [])],
         prioritized: [...prioritized],
         concurrency: cfg.maxConcurrentReviews,
+        reasoningLevel: levelName(cfg.reasoningLevel),
+        reasoningLevels: levels(),
       });
     };
 
@@ -764,7 +773,10 @@ program
             paused = false;
             break;
           case 'account-switch':
-            if (await accountSwitch.apply(it.action)) quotaUntil = 0;
+            if (await accountSwitch.apply(it.action)) {
+              quotaUntil = 0;
+              await driver?.discoverReasoning();
+            }
             break;
           case 'skip-add':
             editList('skip', it.ref, true);
@@ -810,6 +822,21 @@ program
             // 방금 범위에서 뺀 레포에 리뷰를 게시할 수 있고, 게시는 못 되돌린다.
             repoSource.reset();
             console.log(chalk.cyan(`    감시 범위 변경: include=${it.include.join(',') || '(없음)'}`));
+            break;
+          }
+          case 'reasoning-set': {
+            const error = rejectLevel(it.value);
+            if (error) {
+              console.log(chalk.yellow(`  ⚠ ${error}`));
+              break;
+            }
+            try {
+              patchConfigFile({ reasoningLevel: it.value });
+              cfg.reasoningLevel = it.value;
+              console.log(chalk.cyan(`    추론 강도: ${it.value} — 다음 전송부터 적용됩니다.`));
+            } catch (e) {
+              console.log(chalk.red(`  ✗ 추론 강도 저장 실패: ${String(e)}`));
+            }
             break;
           }
           case 'concurrency-set': {
@@ -958,7 +985,7 @@ program
       settled: (e, outcome) => settleRound(e, outcome),
       // 사이클 시작의 게이트와 같은 조건을 **라운드마다** 다시 본다 — 슬롯 채우기는 사이클 밖
       // (라운드 완료·--once 의 drain)에서도, 탭을 빌리는 대기 뒤에도 일어난다 (#53 리뷰).
-      canStart: () => !stopRequested && !paused && !accountSwitch.blocked &&
+      canStart: () => !stopRequested && !paused && !accountSwitch.blocked && !unavailable() &&
         intents.pending === 0 && Date.now() >= quotaUntil,
       onLeaseError: (e, remaining) => {
         const why = (e instanceof Error ? e.message : String(e)).split('\n')[0];
@@ -1017,6 +1044,8 @@ program
               parsePRRef(r) ? null : `잘못된 PR 참조: "${r}" — 'owner/repo#12' 형식이어야 합니다.`;
 
             switch (intent.kind) {
+              case 'reasoning-set':
+                return rejectLevel(intent.value);
               case 'skip-add':
               case 'skip-remove':
                 return badRef(intent.ref);
@@ -1116,6 +1145,8 @@ program
         progress.patch({ account: user.email ?? user.name ?? null });
         await stage(`리뷰 프로젝트 진입 (${cfg.chatgptProjectName ?? cfg.chatgptProjectUrl})`, () => d.startNewChat());
         progress.patch({ project: await d.projectEntry() });
+        await d.discoverReasoning();
+        publishControl();
         console.log(chalk.dim('  프로젝트 자동 진입 확인 완료'));
       }
       browserReady = true;
@@ -1565,13 +1596,15 @@ program
       // 횟수)로 만든 큐라, 그대로 채우면 첫 저장이 정리된 상태 파일을 덮어쓰고 새 계정으로는 못
       // 여는 옛 대화를 회수하려 든다 (#60 리뷰). 다음 사이클이 정리된 파일로 다시 스캔한다.
       if (await accountSwitch.autoComplete()) {
+        await driver?.discoverReasoning();
+        publishControl();
         quotaUntil = 0;
         tally();
         return false;
       }
 
       // ── 일시정지: 감시·동기화는 계속하고 실행만 멈춘다 ──
-      if (paused || accountSwitch.blocked) {
+      if (paused || accountSwitch.blocked || unavailable()) {
         tally();
         if (queue.length > 0 && Date.now() - pauseNotified > HEARTBEAT_MS) {
           pauseNotified = Date.now();

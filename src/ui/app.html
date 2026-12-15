@@ -145,8 +145,9 @@
   .btn.warn:hover { border-color: var(--warn); color: var(--warn); }
   .btn.lg { padding: .32rem .7rem; font-size: .78rem; }
   /* 동시 실행 수 선택 — 버튼 줄에 섞여 있어야 하므로 .btn 위에 얹는다 */
-  #lbl-conc { display: inline-flex; align-items: center; gap: .3rem; cursor: default; }
-  #lbl-conc select {
+  #lbl-reasoning[hidden] { display: none; }
+  #lbl-conc, #lbl-reasoning { display: inline-flex; align-items: center; gap: .3rem; cursor: default; }
+  #lbl-conc select, #lbl-reasoning select {
     font: inherit; font-size: .72rem; color: inherit; cursor: pointer;
     background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 0 .2rem;
   }
@@ -158,7 +159,7 @@
    * 통째로 안 보인다 (실측: option color #fff · background transparent —
    * 배경이 투명이라 팝업 표면 색이 그대로 비친다).
    */
-  #lbl-conc select option { color: var(--fg); background: var(--panel); }
+  #lbl-conc select option, #lbl-reasoning select option { color: var(--fg); background: var(--panel); }
   /*
    * 요청은 했지만 루프가 아직 적용하지 않은 컨트롤.
    *
@@ -255,6 +256,10 @@
   </div>
   <button class="btn" id="btn-pause">⏸ 일시정지</button>
   <button class="btn" id="btn-account">계정 변경</button>
+  <label class="btn" id="lbl-reasoning" title="기존 대화에서는 선택된 모델을 우선합니다. 다음 전송부터 적용되며 재시작 후에도 유지됩니다.">
+    추론
+    <select id="sel-reasoning" disabled><option>확인 중…</option></select>
+  </label>
   <label class="btn" id="lbl-conc" title="한 번에 몇 건까지 동시에 리뷰할지 — 같은 계정의 ChatGPT 한도를 그만큼 빨리 씁니다">
     동시
     <select id="sel-conc">
@@ -676,6 +681,10 @@ $('btn-only-clear').addEventListener('click', () =>
   sendIntent({ kind: 'only-set', refs: [] }, [['only', []]]),
 );
 
+$('sel-reasoning').addEventListener('change', (e) => {
+  const value = e.target.value;
+  sendIntent({ kind: 'reasoning-set', value }, [['reasoning', value]]);
+});
 // 동시 리뷰 수. 다음 사이클부터 적용된다 — 진행 중인 배치는 건드리지 않는다.
 $('sel-conc').addEventListener('change', (e) => {
   const value = Number(e.target.value);
@@ -831,8 +840,27 @@ function renderControl() {
   $('btn-pause').classList.toggle('on', paused);
   $('btn-pause').classList.toggle('pending', pendingOn('paused'));
 
-  // 설정 파일을 손으로 고쳐 3 같은 값이 들어올 수 있다 — 목록에 없으면 만들어
-  // 보여준다. 선택지에 없다고 화면이 1 이라고 우기면 그게 더 나쁜 거짓말이다.
+  const levels = ctl.reasoningLevels || [];
+  const selected = pick('reasoning', ctl.reasoningLevel);
+  const reason = $('sel-reasoning');
+  const missing = !levels.includes(selected);
+  const hint = levels.length ? selected + ' 사용 불가 · 선택 필요' : snap?.ready ? '확인 실패' : '확인 중…';
+  const options = JSON.stringify([levels, missing && hint]);
+  if (reason.dataset.options !== options) {
+    reason.dataset.options = options;
+    reason.replaceChildren(...levels.map(name => new Option(name, name)));
+    if (missing) {
+      const placeholder = new Option(hint, '');
+      placeholder.disabled = true;
+      reason.prepend(placeholder);
+    }
+  }
+  reason.value = missing ? '' : selected;
+  reason.disabled = !levels.length || !snap?.ready;
+  $('lbl-reasoning').hidden = snap?.mode === 'observe';
+  $('lbl-reasoning').classList.toggle('pending', pendingOn('reasoning'));
+  $('lbl-reasoning').classList.toggle('warn', missing && !!levels.length);
+
   const conc = pick('conc', ctl.concurrency == null ? 1 : ctl.concurrency);
   const sel = $('sel-conc');
   if (![...sel.options].some((o) => Number(o.value) === conc)) {

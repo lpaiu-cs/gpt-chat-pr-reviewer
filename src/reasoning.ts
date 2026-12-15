@@ -1,0 +1,173 @@
+import type { Locator, Page } from 'playwright';
+
+// 슬라이더 위치는 계정과 모델에 따라 달라진다. 저장하고 검증하는 값은 화면의 이름이다.
+export function levelName(name: string): string {
+  return /^(extra[ -]?high|xhigh)$/i.test(name.trim()) ? 'Extra High' : name.trim();
+}
+
+export function isInstant(name: string): boolean {
+  return /^instant\b/i.test(name.trim());
+}
+
+interface Selection {
+  levels: string[];
+  label: string | null;
+  usedCurrent?: boolean;
+  onlyInstant?: boolean;
+}
+
+/** 기동 시 전 단계를 읽는다. 전송 시에는 앞서 읽은 위치를 힌트로만 쓰고 이름을 다시 확인한다. */
+export async function selectReasoning(
+  page: Page, composer: Locator, requested: string,
+  { known, continuing, verify }: { known?: readonly string[]; continuing?: boolean; verify?: string } = {},
+): Promise<Selection> {
+  const button = composer.getByRole('button', { name: 'Select ChatGPT model', exact: true });
+  const menu = page.locator('[role="menu"][data-state="open"]').filter({ has: page.locator('[data-reasoning-slider]') });
+  const models = menu.locator('[role="menuitemradio"]');
+  const checked = models.and(page.locator('[aria-checked="true"]'));
+  const modelName = async () => {
+    const name = await checked.evaluate(el =>
+      (el.querySelector('[data-menu-row-content] span') ?? el).textContent?.trim(), undefined, { timeout: 5000 });
+    if (!name) throw new Error('선택된 모델 이름을 읽지 못했습니다.');
+    return name;
+  };
+  const choose = async (item: Locator) => {
+    // 하위 메뉴가 닫혀 있어도 모델 행은 DOM에 남는다. 먼저 실제 선택 화면을 연다.
+    const picker = menu.locator('[data-model-picker-view-toggle]');
+    if (await picker.isVisible() && !await menu.getByRole('menuitemradio').count()) {
+      await picker.click({ timeout: 5000 });
+    }
+    await item.click({ timeout: 5000 });
+    if (!await menu.isVisible()) await button.click({ timeout: 5000 });
+    await item.and(checked).waitFor({ state: 'attached', timeout: 5000 });
+  };
+  await button.click({ timeout: 10_000 });
+  try {
+    // BitChord#13: 프로젝트 홈은 Latest 5단계, 기존 대화는 Default 6단계였다.
+    // 기존 대화에서는 선택된 모델부터 확인한다. 강도가 없을 때만 같은 메뉴에서 모델을 바꾼다.
+    await models.first().waitFor({ state: 'attached', timeout: 5000 });
+    const enabled = models.and(page.locator(':not([aria-disabled="true"]):not([data-disabled]):not([disabled])'));
+    // 첨부나 입력 도중 모델이 바뀌었다면 클릭하지 않는다. 이 단계에서는 메뉴를 읽기만 한다.
+    if (verify) {
+      if (!await checked.and(enabled).count()) throw new Error('활성 모델 확인 실패');
+      const current = await adjustPower(page, menu);
+      const label = `${await modelName()} · ${current.label}`;
+      if (isInstant(current.selected) || label !== verify) {
+        throw new Error(`전송 직전 추론 설정이 변경됐습니다 (${label}) — 전송하지 않습니다.`);
+      }
+      return { levels: current.levels, label };
+    }
+    const latest = enabled.filter({ hasText: /^Latest$/i });
+    const standard = enabled.filter({ hasText: /^Default$/i });
+    const preferred = await latest.count() ? latest : await standard.count() ? standard : enabled.first();
+    if (!await enabled.count()) throw new Error('선택 가능한 모델이 없습니다.');
+    if ((!continuing || !await checked.and(enabled).count()) && !await preferred.and(checked).count()) {
+      await choose(preferred);
+    }
+    const adjust = async (wanted = requested, hint = known) => {
+      if (await checked.isDisabled({ timeout: 5000 })) throw new Error('선택된 모델이 비활성화되어 있습니다.');
+      const model = await modelName();
+      const result = await adjustPower(page, menu, wanted, hint);
+      if (await modelName() !== model) throw new Error('추론 강도 설정 중 모델이 변경됐습니다.');
+      const allowed = !isInstant(result.selected) && result.selected === levelName(wanted);
+      return { levels: result.levels, selected: result.selected, label: allowed ? `${model} · ${result.label}` : null };
+    };
+    const result = await adjust();
+    if (result.label || !continuing || isInstant(requested)) return result;
+
+    // Default 외에 명시적으로 선택할 수 있는 모델이 있는 메뉴도 있다.
+    // 모두 불가능하면 원래 선택으로 돌아가고 실제로 가능한 강도를 알린다.
+    const original = await modelName();
+    const byName = (name: string) => enabled.filter({ hasText: new RegExp('^' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$') });
+    const names = await enabled.evaluateAll(els => els.map(el => el.textContent?.trim() ?? ''));
+    const alternatives = [...new Set(['Latest', 'Default', ...names])].filter(name => name && name !== original && names.includes(name));
+    let onlyInstant = result.levels.every(isInstant);
+    for (const name of alternatives) {
+      const item = byName(name);
+      if (await item.count() !== 1 || !await item.isEnabled()) throw new Error('모델 선택지가 변경됐습니다.');
+      await choose(item);
+      const selected = await adjust();
+      if (selected.label) return selected;
+      onlyInstant &&= selected.levels.every(isInstant);
+    }
+    if (await modelName() !== original) await choose(byName(original));
+    if (isInstant(result.selected)) return { ...result, onlyInstant };
+    // 모델을 바꿨다가 돌아오면 슬라이더가 초기화될 수 있다. 처음 강도를 다시 맞추고 검증한다.
+    return { ...await adjust(result.selected, result.levels), usedCurrent: true };
+  } finally {
+    if (await menu.count()) await page.keyboard.press('Escape');
+  }
+}
+
+async function adjustPower(page: Page, menu: Locator, requested?: string, known?: readonly string[]) {
+  const power = menu.locator('[data-reasoning-slider]');
+  const slider = power.locator('[role="slider"]');
+  await power.focus({ timeout: 5000 });
+  const attr = async (key: string) => {
+    const raw = await slider.getAttribute('aria-value' + key, { timeout: 5000 });
+    if (!raw || !/^\d+$/.test(raw)) throw new Error(`슬라이더 ${key} 확인 실패`);
+    return Number(raw);
+  };
+  const min = await attr('min'), max = await attr('max'), initial = await attr('now');
+  const count = max - min + 1;
+  if (count < 1 || count > 32 || initial < min || initial > max) throw new Error('추론 강도 범위 오류');
+
+  // 잠긴 단계도 aria-valuemax에는 포함된다. 잠긴 곳으로 이동하면 값이 그대로거나
+  // 접근 권한 안내가 열린다. 실제 순번은 유지하고 선택 가능한 단계만 탐색한다.
+  const ticks = await power.locator('[data-selected]').evaluateAll(els =>
+    els.map(el => el.getAttribute('data-locked') === 'true'));
+  if (ticks.some(Boolean) && ticks.length !== count) throw new Error('잠긴 추론 강도 위치 확인 실패');
+  const positions = Array.from({ length: count }, (_, i) => min + i).filter(pos => !ticks[pos - min]);
+  if (!positions.includes(initial)) throw new Error('현재 추론 강도가 잠겨 있습니다.');
+
+  const move = async (target: number) => {
+    let now = await attr('now');
+    for (let step = 0; now !== target && step < count; step++) {
+      const next = positions[positions.indexOf(now) + Math.sign(target - now)];
+      if (next === undefined || !positions.includes(now)) throw new Error('추론 강도 위치가 변경됐습니다.');
+      await page.keyboard.press(next > now ? 'ArrowRight' : 'ArrowLeft');
+      await slider.and(page.locator(`[aria-valuenow="${next}"]`)).waitFor({ state: 'attached', timeout: 2000 });
+      now = next;
+    }
+    if (now !== target) throw new Error('추론 강도 이동 실패');
+  };
+  const read = async (pos: number) => {
+    // aria-valuenow와 설명이 서로 다른 렌더에서 바뀔 수 있다.
+    let desc = '';
+    for (let retry = 0; retry < 20; retry++) {
+      desc = await power.evaluate(el => (el.getAttribute('aria-describedby') ?? '').split(/\s+/)
+        .map(id => document.getElementById(id)?.textContent?.trim() ?? '')
+        .find(text => /, \d+ of \d+/.test(text)) ?? '', undefined, { timeout: 3000 });
+      const match = /^(.+?), (\d+) of (\d+)/.exec(desc);
+      if (match && Number(match[2]) === pos - min + 1 && Number(match[3]) === count &&
+          await attr('now') === pos) return levelName(match[1].trim());
+      await page.waitForTimeout(50);
+    }
+    throw new Error(`슬라이더 ${pos}/${max} — ${desc || '강도 이름 없음'}`);
+  };
+
+  const selection = (selected: string, pos: number, levels: string[]) =>
+    ({ levels, selected, label: `${selected} (${pos - min + 1}/${count})` });
+  if (requested === undefined) return selection(await read(initial), initial, []);
+  const wanted = levelName(requested);
+  if (known && known.length === positions.length && known.includes(wanted)) {
+    const pos = positions[known.indexOf(wanted)];
+    await move(pos);
+    if (await read(pos) === wanted) return selection(wanted, pos, [...known]);
+  }
+  const levels: string[] = [];
+  let restore = initial;
+  try {
+    for (const pos of positions) {
+      await move(pos);
+      levels.push(await read(pos));
+    }
+    if (new Set(levels).size !== positions.length) throw new Error('추론 강도 이름 중복');
+    if (levels.includes(wanted)) restore = positions[levels.indexOf(wanted)];
+  } finally {
+    await move(restore);
+  }
+  const selected = await read(restore);
+  if (selected !== levels[positions.indexOf(restore)]) throw new Error('추론 강도 이름이 변경됐습니다.');
+  return selection(selected, restore, levels);
+}
