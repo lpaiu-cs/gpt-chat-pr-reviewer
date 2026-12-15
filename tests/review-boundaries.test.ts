@@ -168,6 +168,39 @@ test('사용자 템플릿에 라운드 마커가 없어도 실제 전송한 식�
   assert.equal(f.posts.length, 1);
 }));
 
+test('전송 실패로 멈춘 대화는 재시작 후 늦은 답을 먼저 확인하고 그대로면 새 대화만 쓴다', async () => {
+  for (const unchanged of [true, false]) await fixture(async f => {
+    const send = f.driver.sendAndCollect.bind(f.driver);
+    let answer = '';
+    f.driver.sendAndCollect = async (...args) => {
+      answer = await send(...args);
+      if (f.controls.prompts.length === 1) throw new GenerationEndedError('Message delivery timed out', 'thought');
+      return answer;
+    };
+    assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'failed');
+    const ctx = loadContext(f.cfg, 'o', 'r', 1)!;
+    assert.equal(ctx.pendingSend?.stalledNode, 'thought');
+    assert.equal(ctx.pendingSend?.recoverAfter, undefined);
+    const snapshot = { status: 'OPEN' as const, headSha: head, baseRef: 'main' };
+    applySyncEvents(f.cfg, ctx, snapshot);
+    f.driver.resumeChat = async () => true;
+    f.driver.stillAtStalledNode = async () => { throw new Error('서버 기록 조회 실패'); };
+    assert.equal(await runRound(f.cfg, f.driver, ctx), 'failed');
+    assert.equal(f.controls.prompts.length, 1, '판별할 수 없을 때는 재전송 금지');
+    applySyncEvents(f.cfg, ctx, snapshot);
+    let opened = 0;
+    f.driver.stillAtStalledNode = async node => { assert.equal(node, 'thought'); return unchanged; };
+    f.driver.findRound = async () => 0;
+    f.driver.collectFrom = async () => { assert.equal(unchanged, false); return answer; };
+    f.driver.startNewChat = async () => { opened++; };
+    assert.equal(await runRound(f.cfg, f.driver, ctx), 'posted');
+    assert.equal(opened, unchanged ? 1 : 0);
+    assert.equal(f.controls.prompts.length, unchanged ? 2 : 1);
+    assert.equal(f.posts.length, 1);
+    assert.equal(ctx.pendingSend, undefined);
+  });
+});
+
 test('답 없는 종료 뒤 자연어로 이어받은 리뷰는 재시작 후에도 재전송 없이 원래 대상에 게시한다', async () => fixture(async f => {
   const send = f.driver.sendAndCollect.bind(f.driver);
   let answer = '';
@@ -597,6 +630,33 @@ test('교체 실패 시 기존 상태를 보존하고 손상된 상태를 신규
   fs.writeFileSync(path.join(f.cfg.dataDir, 'state/o__r__1.json'), '{"state":');
   assert.throws(() => loadContext(f.cfg, 'o', 'r', 1), /신규 PR로 덮어쓰지/);
   assert.throws(() => listContexts(f.cfg), /신규 PR로 덮어쓰지/);
+}));
+
+test('옛 응답 회수 중 head가 바뀌면 프로젝트 진입 실패 전에 새 대상의 예산을 확정한다', async () => fixture(async f => {
+  const snapshot = { status: 'OPEN' as const, headSha: head, baseRef: 'main' };
+  f.ctx.conversationUrl = 'https://chatgpt.com/c/fixture';
+  f.ctx.pendingSend = { round: 1, headSha: 'd'.repeat(40), baseRef: 'main', mergeBaseSha: base,
+    at: new Date().toISOString(), recoverAfter: new Date().toISOString() };
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'failed');
+  assert.equal(f.ctx.pendingSend?.recoverAfter, undefined);
+  applySyncEvents(f.cfg, f.ctx, snapshot);
+  assert.equal(f.ctx.state, 'REVIEW_DUE');
+  assert.equal(f.ctx.retryCount, 0, '새 커밋의 첫 시도는 재시도가 아니다');
+  assert.deepEqual(f.ctx.retryTarget, { headSha: head, baseRef: 'main' });
+  f.driver.resumeChat = async () => false;
+  f.driver.startNewChat = async () => { throw new Error('홈 로딩 실패'); };
+  for (let n = 1; n <= f.cfg.maxAutoRetries; n++) {
+    assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'failed');
+    assert.equal(f.ctx.pendingSend, undefined);
+    applySyncEvents(f.cfg, f.ctx, snapshot);
+    assert.equal(f.ctx.state, 'REVIEW_DUE');
+    assert.equal(f.ctx.retryCount, n);
+  }
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'failed');
+  applySyncEvents(f.cfg, f.ctx, snapshot);
+  assert.equal(f.ctx.state, 'ERROR');
+  assert.equal(f.controls.prompts.length, 0);
+  assert.equal(f.posts.length, 0);
 }));
 
 test('재시도를 다 쓴 ERROR 는 리뷰 대상이 바뀌면 재시도 횟수를 다시 받는다', async () => fixture(async f => {

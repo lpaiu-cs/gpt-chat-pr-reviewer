@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { chromium, errors } from 'playwright';
 import { enterProject, readProjectEntry } from '../src/project-entry.js';
 import { ChatGPTDriver } from '../src/chatgpt.js';
 import { loadConfig } from '../src/config.js';
@@ -99,6 +99,44 @@ const NEW_UI = `
   }
 </script>`;
 
+test('실제 Chrome: 홈 입력창이 없어도 사이드바로 진입하고 로딩 중인 홈을 다시 열지 않는다', async () => {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  const page = await browser.newPage();
+  const entry = { url: 'https://chatgpt.com/g/g-p-1234/project', name: 'Reviews' };
+  let loads = 0;
+  await page.route('https://chatgpt.com/**', route => route.fulfill({
+    contentType: 'text/html',
+    body: ++loads === 1 ? NEW_UI.replace(' + composer;', ';') : NEW_UI,
+  }));
+  try {
+    await page.goto('https://chatgpt.com/');
+    const input = loadConfig('tests/__missing__.json').selectors.textInput;
+    assert.equal(await page.locator(input).count(), 0);
+    await enterProject(page, entry, input);
+    assert.deepEqual(await readProjectEntry(page, input), entry);
+    assert.equal(loads, 1);
+  } finally { await browser.close(); }
+});
+
+test('빈 홈이 계속되면 한 번만 다시 열고 현재 화면을 보고한다', async () => {
+  const cfg = { ...loadConfig('tests/__missing__.json'), chatgptProjectUrl: 'https://chatgpt.com/g/g-p-1234/project',
+    chatgptProjectName: 'Reviews' };
+  const driver = new ChatGPTDriver(cfg) as any;
+  let loads = 0, waits = 0;
+  const locator = {
+    first() { return this; }, or() { return this; }, filter() { return this; },
+    async waitFor() { waits++; throw new errors.TimeoutError('locator.waitFor: Timeout 15000ms exceeded.'); },
+  };
+  driver.page = {
+    url: () => 'https://chatgpt.com/', title: async () => 'Loading',
+    locator: () => locator, getByRole: () => locator,
+    goto: async (url: string) => { loads++; assert.equal(url, 'https://chatgpt.com/'); },
+  };
+  await assert.rejects(driver.startNewChat(), /홈.*시간 초과.*Loading/);
+  assert.equal(waits, 2);
+  assert.equal(loads, 1);
+});
+
 test('실제 Chrome: 한국어 사이드바의 "<이름>에서 새 채팅" 으로 진입한다', async () => {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   const page = await browser.newPage();
@@ -155,6 +193,16 @@ test('실제 Chrome: 개편 화면에서 진입·대화 복귀·라운드 찾기
     assert.equal(baseline, 1);
     assert.equal(await driver.collectFrom(60_000, { askedBefore: 'u1' }), '{"summary":"ok"}');
     assert.deepEqual(auth, ['Bearer token', 'Bearer token']);
+
+    const banner = 'Message delivery timed out. Please try again. Retry';
+    await page.locator('main').evaluate((el, text) => {
+      el.insertAdjacentHTML('afterbegin', `<div>${text}</div>`);
+      [...el.querySelectorAll('[data-user-message-bubble]')].at(-1)!.textContent = text;
+      el.insertAdjacentHTML('beforeend', `<div data-message-author-role="assistant">${text}</div><div hidden>${text}</div>`);
+    }, banner);
+    assert.equal((await driver.uiTextTail(page, true)).includes(banner), false, '이전 안내, 메시지, 숨은 안내 제외');
+    await page.locator('main').evaluate((el, text) => el.insertAdjacentHTML('beforeend', `<div>${text}</div>`), banner);
+    assert.equal((await driver.uiTextTail(page, true)).includes(banner), true);
 
     const { readComposerInPage } = await import('../src/chatgpt.js');
 

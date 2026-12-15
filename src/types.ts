@@ -233,6 +233,8 @@ export interface PRContext {
     marker?: string;
     /** 답 없이 생성이 끝났다. 재시도에서는 늦은 답·검증된 후속 답을 회수하고 빈 자리는 다시 묻는다. */
     ended?: boolean;
+    /** 전송 실패 안내 뒤 생성 중으로 고정된 마지막 중간 노드. 재시도 때 서버 기록과 대조한다. */
+    stalledNode?: string;
     /** 타임아웃 후 다음 응답 회수 시각. 재전송 없이 일반 실패 재시도와 별도로 확인한다. */
     recoverAfter?: string;
     /** 전송 때 맞춘 모델·추론 강도 — 회수한 답을 게시할 때 표기한다. */

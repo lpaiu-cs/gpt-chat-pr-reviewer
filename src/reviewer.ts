@@ -259,13 +259,9 @@ export function applySyncEvents(cfg: AppConfig, ctx: PRContext, data: SyncSnapsh
   const recovery = ctx.pendingSend?.recoverAfter;
   if (ctx.state === 'ERROR' && recovery) {
     if (Date.now() >= Date.parse(recovery)) fire(ctx, 'RETRY', { note: '타임아웃 응답 회수 — 재전송 없음' });
-  } else if (ctx.state === 'ERROR' && ctx.retryCount < cfg.maxAutoRetries) {
-    fire(ctx, 'RETRY', {
-      note: `자동 재시도 ${ctx.retryCount + 1}/${cfg.maxAutoRetries}`,
-      patch: { retryCount: ctx.retryCount + 1 },
-    });
   } else if (ctx.state === 'ERROR') {
-    // 재시도를 다 썼다. 횟수는 **그 대상에 대한** 예산이다 — 대상이 바뀌면 새 리뷰라 다시 준다.
+    // 첫 재시도부터 대상을 비교한다. 소진될 때까지 기다리면 이전 대화 진입 실패로
+    // pendingSend가 먼저 지워져 새 커밋의 첫 시도까지 재시도로 센다 (reelsmap#25).
     // 기준은 예산이 걸린 대상(retryTarget)이고, 처음이면 실패한 시도가 보낸 대상(pendingSend),
     // 그것도 없으면 지금 값이다. 한 번도 리뷰되지 않은 PR 은 headShaAtLastReview 가 없어
     // lastReviewed 로는 못 잰다.
@@ -280,6 +276,11 @@ export function applySyncEvents(cfg: AppConfig, ctx: PRContext, data: SyncSnapsh
       fire(ctx, 'RETRY', {
         note: `${moved} — 재시도 횟수 초기화`,
         patch: { retryCount: 0, retryTarget: { headSha: data.headSha, baseRef: data.baseRef } },
+      });
+    } else if (ctx.retryCount < cfg.maxAutoRetries) {
+      fire(ctx, 'RETRY', {
+        note: `자동 재시도 ${ctx.retryCount + 1}/${cfg.maxAutoRetries}`,
+        patch: { retryCount: ctx.retryCount + 1 },
       });
     }
   }
@@ -570,7 +571,7 @@ export function syncPRFromProbe(cfg: AppConfig, ctx: PRContext, probe: PRProbe):
  */
 export type ConversationPlan =
   | { action: 'resume'; url: string; turnsUsed: number }
-  | { action: 'new'; reason: 'first' | 'rotate' | 'dry-run' | 'project-changed'; turnsUsed: number };
+  | { action: 'new'; reason: 'first' | 'rotate' | 'dry-run' | 'project-changed' | 'stalled'; turnsUsed: number };
 
 /**
  * 저장된 대화를 이어 쓸지, 새로 열지 결정한다 (순수 함수).
@@ -596,6 +597,8 @@ export function planConversation(
   if (chatgptProjectId(cfg.chatgptProjectUrl ?? '') !== chatgptProjectId(url)) {
     return { action: 'new', reason: 'project-changed', turnsUsed: 0 };
   }
+  // 회수할 답이 없었다. 생성 중으로 남은 대화에는 다음 질문을 보내지 않는다.
+  if (ctx.pendingSend?.stalledNode) return { action: 'new', reason: 'stalled', turnsUsed: 0 };
 
   // 회전 판정은 완료된 라운드가 아니라 실제 전송 횟수로 한다. 파싱·게시가 실패해
   // ctx.round 가 늘지 않아도 프롬프트와 응답은 이미 대화에 쌓였기 때문이다.
@@ -684,9 +687,12 @@ async function enterConversation(
   } else if (plan.reason === 'dry-run') {
     // 저장된 대화 참조는 그대로 둔다 — 건드리지 않는 것이 목적이다
     console.log(chalk.dim('  dry-run — 저장된 대화 대신 일회성 새 대화에서 실행합니다.'));
+  } else if (plan.reason === 'stalled') {
+    console.log(chalk.yellow('  ⚠ 전송 시간 초과 후 멈춘 대화 대신 새 대화에서 리뷰합니다.'));
   }
 
   await driver.startNewChat();
+  if (plan.action === 'new' && plan.reason === 'stalled') releaseConversation(ctx);
   return false;
 }
 
@@ -961,10 +967,13 @@ async function reclaimRound(
   };
   if (!sent.mergeBaseSha) return null; // 구버전 전송은 고정 diff를 제공하지 않았다.
 
+  const stalled = ctx.pendingSend?.stalledNode;
   const verdict = judgeReclaim(ctx, round, await currentTarget(ctx));
   if (verdict !== 'ok') {
+    if (verdict === 'unknown-current' && (stalled || ctx.pendingSend?.recoverAfter)) {
+      throw new Error('현재 리뷰 대상을 확인하지 못했습니다');
+    }
     if (ctx.pendingSend?.recoverAfter) {
-      if (verdict === 'unknown-current') throw new Error('현재 리뷰 대상을 확인하지 못했습니다');
       delete ctx.pendingSend.recoverAfter;
       throw new Error(`${RECLAIM_REFUSAL[verdict]} — 지연 응답 회수를 중단합니다. 리뷰 대상을 확인한 뒤 다시 요청하세요.`);
     }
@@ -983,15 +992,22 @@ async function reclaimRound(
 
   // 재전송하지 않으므로 어시스턴트 메시지가 없어도 된다 — 응답 전에 죽은 대화가
   // 정확히 그 모습이고, 여기서 실패로 보면 이 복구가 통째로 무의미해진다.
-  if (!(await driver.resumeChat(url, { requireAssistant: false }))) return null;
+  if (!(await driver.resumeChat(url, { requireAssistant: false }))) {
+    if (stalled) throw new Error('전송 실패 이후 대화에 복귀하지 못해 재전송을 보류합니다.');
+    return null;
+  }
+  if (stalled && await driver.stillAtStalledNode(stalled)) return null;
 
-  const baseline = await driver.findRound(marker, ctx.pendingSend?.ended === true, raw => {
+  const baseline = await driver.findRound(marker, ctx.pendingSend?.ended === true && !stalled, raw => {
     const result = parseGPTResponse(raw);
     if (!result.parsed || isAccessFailure(result)) return false;
     try { assertReviewedTarget(result, sent); return true; }
     catch { return false; }
   });
-  if (baseline === null) return null;
+  if (baseline === null) {
+    if (stalled) throw new Error('전송 실패 이후 대화 기록이 바뀌었지만 이번 질문을 확인하지 못해 재전송을 보류합니다.');
+    return null;
+  }
 
   console.log(chalk.dim('  이 라운드 질문이 대화에 이미 있습니다 — 재질문 없이 응답만 회수합니다.'));
   progress.phase('waiting');
@@ -1480,6 +1496,7 @@ export async function runRound(
     // 빈 응답은 다시 묻되 무기한 회수는 중단하고, 일반 재시도 예산을 따른다.
     if (e instanceof GenerationEndedError && ctx.pendingSend) {
       ctx.pendingSend.ended = true;
+      ctx.pendingSend.stalledNode = e.stalledNode;
       delete ctx.pendingSend.recoverAfter;
     }
     const recovering = canRecoverResponse(cfg, ctx) && (timedOut || !!ctx.pendingSend?.recoverAfter);
