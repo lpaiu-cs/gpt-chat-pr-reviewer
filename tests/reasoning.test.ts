@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium, type Page } from 'playwright';
-import { selectReasoning } from '../src/reasoning.js';
+import { actionFailure, selectReasoning } from '../src/reasoning.js';
 
 /**
  * 모델 메뉴 흉내. 실제 화면에서 확인한 성질만 옮긴다:
@@ -11,7 +11,8 @@ import { selectReasoning } from '../src/reasoning.js';
  */
 type Models = Record<string, { levels: string[] | null; disableAfterSelect?: boolean }>;
 
-const menuPage = (models: Models, current: string) => `<!doctype html><html><body>
+// overlay: 메뉴가 열려 있는 동안 화면 전체를 덮는 막 (모달 메뉴가 바깥 클릭을 막는 모양).
+const menuPage = (models: Models, current: string, overlay = false) => `<!doctype html><html><body>
 <form><div contenteditable="true"></div>
 <button type="button" aria-label="Select ChatGPT model" id="model-btn">model</button></form>
 <script>
@@ -20,7 +21,8 @@ let current = ${JSON.stringify(current)};
 const pos = {};
 let menu = null, showRows = false;
 window.__state = () => ({ current, open: !!menu });
-function close() { menu?.remove(); menu = null; showRows = false; }
+const OVERLAY = ${JSON.stringify(overlay)};
+function close() { menu?.remove(); menu = null; showRows = false; document.getElementById('overlay')?.remove(); }
 function render() {
   menu?.remove();
   menu = document.createElement('div');
@@ -71,6 +73,13 @@ function render() {
   }
   menu.append(list);
   document.body.append(menu);
+  document.getElementById('overlay')?.remove();
+  if (OVERLAY) {
+    const cover = document.createElement('div');
+    cover.id = 'overlay';
+    cover.style.cssText = 'position:fixed;inset:0';
+    document.body.append(cover);
+  }
 }
 document.getElementById('model-btn').onclick = () => (menu ? close() : render());
 document.addEventListener('keydown', (e) => {
@@ -88,11 +97,11 @@ document.addEventListener('keydown', (e) => {
 
 const LATEST = ['Instant', 'Medium', 'High', 'Extra High', 'Pro'];
 
-async function withMenu(models: Models, current: string, run: (page: Page) => Promise<void>) {
+async function withMenu(models: Models, current: string, run: (page: Page) => Promise<void>, overlay = false) {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   try {
     const page = await browser.newPage();
-    await page.setContent(menuPage(models, current));
+    await page.setContent(menuPage(models, current, overlay));
     await run(page);
   } finally { await browser.close(); }
 }
@@ -120,7 +129,56 @@ test('Instant 뿐인 기존 대화는 다른 모델을 확인한 뒤 원래 모�
 test('다른 모델을 확인하다 실패해도 원래 모델로 돌려놓고 오류를 그대로 알린다', async () => {
   await withMenu({ 'Sol Instant': { levels: ['Instant'] }, Broken: { levels: ['Medium', 'High'], disableAfterSelect: true } },
     'Sol Instant', async page => {
-      await assert.rejects(selectReasoning(page, page.locator('form'), 'Extra High', { continuing: true }), /Timeout/);
+      await assert.rejects(selectReasoning(page, page.locator('form'), 'Extra High', { continuing: true }),
+        /^Error: 모델 "Broken" 선택 확인: locator\.waitFor: Timeout 5000ms exceeded\. \(대상이 나타나지 않음\)$/);
       assert.equal((await state(page)).current, 'Sol Instant');
     });
+});
+
+test('막힌 클릭은 어느 단계에서 무엇이 가로막았는지 한 줄로 남긴다', async () => {
+  await withMenu({ 'Sol Instant': { levels: ['Instant'] }, 'GPT-6.2': { levels: null } }, 'Sol Instant', async page => {
+    await assert.rejects(selectReasoning(page, page.locator('form'), 'Extra High', { continuing: true }), (error: Error) => {
+      assert.equal(error.message.includes('\n'), false, '로그와 카드는 첫 줄만 남긴다');
+      assert.match(error.message,
+        /^모델 목록 보기: locator\.click: Timeout 5000ms exceeded\. \(<div id="overlay".*intercepts pointer events\)$/);
+      return true;
+    });
+    assert.equal((await state(page)).current, 'Sol Instant');
+  }, true);
+});
+
+test('actionFailure: Playwright 호출 기록에서 막힌 이유를 뽑는다', () => {
+  // 실제 Playwright 문구 형식 그대로 (호출 기록은 흐린 글씨 코드로 감싸 온다).
+  const dim = (line: string) => `\u001b[2m${line}\u001b[22m`;
+  const failure = (head: string, ...log: string[]) => new Error([head, 'Call log:', ...log.map(dim)].join('\n'));
+  const covered = failure('locator.click: Timeout 5000ms exceeded.',
+    "  - waiting for locator('[data-model-picker-view-toggle]')",
+    '    - locator resolved to <button data-model-picker-view-toggle="">Models</button>',
+    '  - attempting click action',
+    '    2 × waiting for element to be visible, enabled and stable',
+    '      - element is visible, enabled and stable',
+    '      - scrolling into view if needed',
+    '      - done scrolling',
+    '      - <div data-radix-overlay=""></div> intercepts pointer events',
+    '    - retrying click action',
+    '      - waiting 500ms');
+  assert.equal(actionFailure(covered),
+    'locator.click: Timeout 5000ms exceeded. (<div data-radix-overlay=""></div> intercepts pointer events)');
+  const hidden = failure('locator.click: Timeout 5000ms exceeded.',
+    "  - waiting for locator('#row')",
+    '    - locator resolved to <div role="menuitemradio">Latest</div>',
+    '  - attempting click action',
+    '    3 × waiting for element to be visible, enabled and stable',
+    '      - element is not visible',
+    '    - retrying click action',
+    '      - waiting 500ms');
+  assert.equal(actionFailure(hidden), 'locator.click: Timeout 5000ms exceeded. (element is not visible)');
+  const missing = failure('locator.waitFor: Timeout 5000ms exceeded.', "  - waiting for locator('#nope')");
+  assert.equal(actionFailure(missing), 'locator.waitFor: Timeout 5000ms exceeded. (대상이 나타나지 않음)');
+  const long = failure('locator.click: Timeout 5000ms exceeded.',
+    '    - locator resolved to <div role="menuitemradio">Latest</div>',
+    `      - <div class="${'x'.repeat(300)}"></div> intercepts pointer events`);
+  assert.match(actionFailure(long), /^locator\.click: Timeout 5000ms exceeded\. \(<div class="x+…x+"><\/div> intercepts pointer events\)$/);
+  assert.ok(actionFailure(long).length < 220);
+  assert.equal(actionFailure(new Error('추론 강도 이동 실패')), '추론 강도 이동 실패');
 });

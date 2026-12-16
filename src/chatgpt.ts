@@ -7,7 +7,7 @@
 
 import { chromium, errors, type BrowserContext, type Locator, type Page } from 'playwright';
 import chalk from 'chalk';
-import { isInstant, levelName, selectReasoning } from './reasoning.js';
+import { actionFailure, isInstant, levelName, selectReasoning } from './reasoning.js';
 import { progress } from './progress.js';
 import type { AppConfig } from './types.js';
 import { chatgptProjectId, validateProjectUrl, requireProjectUrl } from './config.js';
@@ -1234,8 +1234,8 @@ export class ChatGPTDriver {
         return label;
       } catch (cause) {
         if (cause instanceof ConversationReasoningError) throw cause;
-        const reason = cause instanceof Error ? cause.message : String(cause);
-        throw new Error(`추론 강도를 ${requested}로 맞추지 못했습니다 — 전송하지 않습니다: ${reason.split('\n')[0]}`, { cause });
+        // 첫 줄만 남기면 Playwright 오류는 "Timeout 5000ms exceeded." 뿐이다 — 막힌 이유를 붙인다.
+        throw new Error(`추론 강도를 ${requested}로 맞추지 못했습니다 — 전송하지 않습니다: ${actionFailure(cause)}`, { cause });
       }
     }, false);
     let requested = this.cfg.reasoningLevel;
