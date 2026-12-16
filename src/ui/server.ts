@@ -16,7 +16,7 @@ import { inspect } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { progress, type BusEvent } from '../progress.js';
-import { intents, INTENT_KINDS, type Intent } from '../intents.js';
+import { intents, INTENT_KINDS, type AccountSwitchAction, type Intent } from '../intents.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -53,7 +53,7 @@ export interface UIServerHandle {
  * 서버가 config 를 직접 알면 UI 계층이 설정 로딩까지 떠안게 된다.
  */
 export interface UIHooks {
-  requestAccountSwitch?: (action: 'start' | 'complete') => void;
+  requestAccountSwitch?: (action: AccountSwitchAction) => void;
   readInstructions: () => string;
   writeInstructions: (body: string) => string;
   /**
@@ -278,7 +278,9 @@ async function handle(
 
       if (url === '/api/account') {
         const action = (body as Record<string, unknown> | null)?.action;
-        if (action !== 'start' && action !== 'complete') throw new Error('action은 start 또는 complete여야 합니다.');
+        if (action !== 'start' && action !== 'complete' && action !== 'cancel') {
+          throw new Error('action은 start, complete, cancel 중 하나여야 합니다.');
+        }
         if (!hooks.requestAccountSwitch) throw new Error('이 데몬에서는 계정 변경을 지원하지 않습니다.');
         hooks.requestAccountSwitch(action);
         json(res, 202, { ok: true });

@@ -671,7 +671,7 @@ export class ChatGPTDriver {
    */
   async ensureAlive(replaceRetired = true): Promise<boolean> {
     const ctxAlive = this.ctx !== null && (this.ctx.browser()?.isConnected() ?? true);
-    const pageAlive = this.page !== null && !this.page.isClosed() && !(replaceRetired && this.pageRetired);
+    const pageAlive = this.hasOpenPage() && !(replaceRetired && this.pageRetired);
     const plan = judgeRevival({ ctxAlive, pageAlive, owned: this.owned });
     if (plan === 'ok') return false;
 
@@ -1020,6 +1020,11 @@ export class ChatGPTDriver {
     // 수동 진입만 성공한 상태를 등록 완료로 오인하지 않는다.
     await this.navigateToChatGPT();
     await this.startNewChat();
+  }
+
+  /** 이 드라이버의 탭이 열려 있는가. 사람이 Chrome 창을 닫으면 컨텍스트와 함께 닫힌다. */
+  hasOpenPage(): boolean {
+    return this.page !== null && !this.page.isClosed();
   }
 
   /** 지금 탭이 ChatGPT 프로젝트 홈이면 그 주소 (네트워크 없이 주소만 본다). */
