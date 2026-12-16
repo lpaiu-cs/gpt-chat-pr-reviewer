@@ -16,6 +16,9 @@
  * 흐르고 둘 다 http·config·상태 머신을 모른다.
  */
 
+/** 계정 전환 단계: 시작 · 새 계정 확인 · 이전 계정으로 되돌리기 (account-switch.ts). */
+export type AccountSwitchAction = 'start' | 'complete' | 'cancel';
+
 /** `'owner/repo#12'` 형식의 PR 참조. 검증은 소비하는 쪽(watch-scope)이 한다. */
 export type Intent =
   | { kind: 'skip-add'; ref: string }
@@ -36,7 +39,7 @@ export type Intent =
   | { kind: 'pause' }
   | { kind: 'resume' }
   /** 대시보드 전용 경로에서만 예약하며 라운드 사이에 적용한다. */
-  | { kind: 'account-switch'; action: 'start' | 'complete' }
+  | { kind: 'account-switch'; action: AccountSwitchAction }
   /**
    * 동시에 돌릴 라운드 수 (`0` = 제한 없음).
    *

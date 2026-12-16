@@ -198,7 +198,7 @@ export interface Snapshot {
   account: string | null;
   project?: { url: string; name: string };
   accountSwitch?: {
-    phase: 'idle' | 'queued' | 'opening' | 'login' | 'checking' | 'complete';
+    phase: 'idle' | 'queued' | 'opening' | 'login' | 'checking' | 'restoring' | 'complete';
     error?: string;
   };
   dryRun: boolean;
