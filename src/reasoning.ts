@@ -9,6 +9,39 @@ export function isInstant(name: string): boolean {
   return /^instant\b/i.test(name.trim());
 }
 
+/**
+ * Playwright 동작 실패를 한 줄로 줄인다 — 첫 줄(타임아웃)에 막힌 이유를 붙인다.
+ *
+ * 로그와 대시보드 카드는 오류의 첫 줄만 남기는데, Playwright 는 첫 줄에 `locator.click: Timeout
+ * 5000ms exceeded.` 만 두고 대상과 이유는 그 아래 호출 기록에 둔다. 그래서 2026-12-16 기존 대화의
+ * 모델 선택 클릭 타임아웃(lolchess_base#262·#265·#267)이 무엇이 왜 막혔는지 가릴 수 없었다.
+ */
+export function actionFailure(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error);
+  const [head, ...rest] = text.split('\n');
+  // 호출 기록은 흐린 글씨(ANSI)로 오고, 같은 줄의 반복은 "2 × " 로 접힌다.
+  const log = rest
+    .map(line => line.replace(/\u001b\[\d+m/g, '').replace(/^\s*(\d+ × )?(- )?/, '').trim())
+    .filter(line => line && line !== 'Call log:');
+  if (!log.length) return head.trim();
+  const reason = [...log].reverse().find(line =>
+    /intercepts pointer events|is not (visible|enabled|stable)|outside of the viewport|not attached|detached|resolved to \d+ elements/.test(line));
+  const resolved = log.some(line => line.startsWith('locator resolved to'));
+  const last = log.filter(line => !/^(waiting \d+ms|retrying|attempting|scrolling|done scrolling)/.test(line)).at(-1);
+  const detail = reason ?? (resolved ? last : '대상이 나타나지 않음');
+  if (!detail) return head.trim();
+  return `${head.trim()} (${detail.length > 160 ? `${detail.slice(0, 110)}…${detail.slice(-45)}` : detail})`;
+}
+
+/** 단계 이름과 막힌 이유를 붙여 다시 던진다 — 어느 클릭이 막혔는지 로그 한 줄로 알 수 있게. */
+async function step<T>(label: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    throw new Error(`${label}: ${actionFailure(error)}`, { cause: error });
+  }
+}
+
 interface Selection {
   levels: string[];
   label: string | null;
@@ -43,26 +76,26 @@ export async function selectReasoning(
     // 하위 메뉴가 닫혀 있어도 모델 행은 DOM에 남는다. 먼저 실제 선택 화면을 연다.
     const picker = menu.locator('[data-model-picker-view-toggle]');
     if (await picker.isVisible() && !await menu.getByRole('menuitemradio').count()) {
-      await picker.click({ timeout: 5000 });
+      await step('모델 목록 보기', () => picker.click({ timeout: 5000 }));
     }
     const names = await namesOf(enabled);
     const index = names.indexOf(name);
     if (index < 0 || index !== names.lastIndexOf(name)) throw new Error('모델 선택지가 변경됐습니다.');
     const item = enabled.nth(index);
-    await item.click({ timeout: 5000 });
-    if (!await menu.isVisible()) await button.click({ timeout: 5000 });
-    await item.and(checked).waitFor({ state: 'attached', timeout: 5000 });
+    await step(`모델 "${name}" 누르기`, () => item.click({ timeout: 5000 }));
+    if (!await menu.isVisible()) await step('모델 메뉴 다시 열기', () => button.click({ timeout: 5000 }));
+    await step(`모델 "${name}" 선택 확인`, () => item.and(checked).waitFor({ state: 'attached', timeout: 5000 }));
     if (await modelName() !== name) throw new Error('선택한 모델이 변경됐습니다.');
   };
-  await button.click({ timeout: 10_000 });
+  await step('모델 메뉴 열기', () => button.click({ timeout: 10_000 }));
   try {
     // BitChord#13: 프로젝트 홈은 Latest 5단계, 기존 대화는 Default 6단계였다.
     // 기존 대화에서는 선택된 모델부터 확인한다. 강도가 없을 때만 같은 메뉴에서 모델을 바꾼다.
-    await models.first().waitFor({ state: 'attached', timeout: 5000 });
+    await step('모델 메뉴 확인', () => models.first().waitFor({ state: 'attached', timeout: 5000 }));
     // 첨부나 입력 도중 모델이 바뀌었다면 클릭하지 않는다. 이 단계에서는 메뉴를 읽기만 한다.
     if (verify) {
       if (!await checked.and(enabled).count()) throw new Error('활성 모델 확인 실패');
-      const current = await adjustPower(page, menu);
+      const current = await step('추론 강도 확인', () => adjustPower(page, menu));
       const label = `${await modelName()} · ${current.label}`;
       if (isInstant(current.selected) || label !== verify) {
         throw new Error(`전송 직전 추론 설정이 변경됐습니다 (${label}) — 전송하지 않습니다.`);
@@ -74,11 +107,13 @@ export async function selectReasoning(
     if (!preferred) throw new Error('선택 가능한 모델이 없습니다.');
     if (!await checked.and(enabled).count() || (!continuing && await modelName() !== preferred)) await choose(preferred);
     const adjust = async (wanted = requested, hint = known) => {
-      if (await checked.isDisabled({ timeout: 5000 })) throw new Error('선택된 모델이 비활성화되어 있습니다.');
+      if (await step('선택된 모델 확인', () => checked.isDisabled({ timeout: 5000 }))) {
+        throw new Error('선택된 모델이 비활성화되어 있습니다.');
+      }
       const model = await modelName();
       // 슬라이더가 없는 모델은 강도를 고를 수 없다 — 쓸 수 없는 선택지로 본다.
       if (!await hasPower()) return { levels: [] as string[], selected: '', label: null };
-      const result = await adjustPower(page, menu, wanted, hint);
+      const result = await step(`"${model}" 추론 강도 조정`, () => adjustPower(page, menu, wanted, hint));
       if (await modelName() !== model) throw new Error('추론 강도 설정 중 모델이 변경됐습니다.');
       const allowed = !isInstant(result.selected) && result.selected === levelName(wanted);
       return { levels: result.levels, selected: result.selected, label: allowed ? `${model} · ${result.label}` : null };
