@@ -22,7 +22,13 @@ export async function selectReasoning(
   { known, continuing, verify }: { known?: readonly string[]; continuing?: boolean; verify?: string } = {},
 ): Promise<Selection> {
   const button = composer.getByRole('button', { name: 'Select ChatGPT model', exact: true });
-  const menu = page.locator('[role="menu"][data-state="open"]').filter({ has: page.locator('[data-reasoning-slider]') });
+  // 추론 강도가 없는 모델(GPT-6.2 등)이 선택돼 있으면 메뉴에 슬라이더 없이 모델 목록만 뜬다.
+  // 슬라이더로 메뉴를 찾으면 그 상태에서 Latest 로 돌아갈 길이 없다 — 2026-12-16 프로젝트 홈이
+  // GPT-6.2 로 바뀐 뒤 기동 탐색과 모든 새 대화가 메뉴를 못 찾고 5초 타임아웃으로 멈췄다.
+  const menu = page.locator('[role="menu"][data-state="open"]')
+    .filter({ has: page.locator('[data-reasoning-slider], [role="menuitemradio"]') });
+  const power = menu.locator('[data-reasoning-slider]');
+  const hasPower = () => power.first().waitFor({ state: 'attached', timeout: 3000 }).then(() => true, () => false);
   const models = menu.locator('[role="menuitemradio"]');
   const checked = models.and(page.locator('[aria-checked="true"]'));
   const enabled = models.and(page.locator(':not([aria-disabled="true"]):not([data-disabled]):not([disabled])'));
@@ -70,6 +76,8 @@ export async function selectReasoning(
     const adjust = async (wanted = requested, hint = known) => {
       if (await checked.isDisabled({ timeout: 5000 })) throw new Error('선택된 모델이 비활성화되어 있습니다.');
       const model = await modelName();
+      // 슬라이더가 없는 모델은 강도를 고를 수 없다 — 쓸 수 없는 선택지로 본다.
+      if (!await hasPower()) return { levels: [] as string[], selected: '', label: null };
       const result = await adjustPower(page, menu, wanted, hint);
       if (await modelName() !== model) throw new Error('추론 강도 설정 중 모델이 변경됐습니다.');
       const allowed = !isInstant(result.selected) && result.selected === levelName(wanted);
@@ -83,14 +91,22 @@ export async function selectReasoning(
     const original = await modelName();
     const alternatives = [...new Set([preferred, ...names])].filter(name => name && name !== original);
     let onlyInstant = result.levels.every(isInstant);
-    for (const name of alternatives) {
-      await choose(name);
-      const selected = await adjust();
-      if (selected.label) return selected;
-      onlyInstant &&= selected.levels.every(isInstant);
+    try {
+      for (const name of alternatives) {
+        await choose(name);
+        const selected = await adjust();
+        if (selected.label) return selected;
+        onlyInstant &&= selected.levels.every(isInstant);
+      }
+    } catch (error) {
+      // 시험 삼아 고른 모델을 그대로 두지 않는다. 실패한 채 남은 선택은 그 대화에 기억되고,
+      // 프로젝트 홈이 GPT-6.2 로 바뀌어 있던 것도 이 경로일 수 있다 (2026-12-16 — 확인은 못 했다).
+      if (await modelName().catch(() => original) !== original) await choose(original).catch(() => {});
+      throw error;
     }
     if (await modelName() !== original) await choose(original);
-    if (isInstant(result.selected)) return { ...result, onlyInstant };
+    // 원래 모델에 슬라이더가 없거나 Instant 뿐이면 이 대화에서는 보낼 수 없다.
+    if (!result.levels.length || isInstant(result.selected)) return { ...result, onlyInstant };
     // 모델을 바꿨다가 돌아오면 슬라이더가 초기화될 수 있다. 처음 강도를 다시 맞추고 검증한다.
     return { ...await adjust(result.selected, result.levels), usedCurrent: true };
   } finally {

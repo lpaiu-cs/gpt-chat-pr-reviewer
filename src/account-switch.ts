@@ -62,6 +62,8 @@ export class AccountSwitch {
     const url = driver.projectHomeUrl();
     if (!url) return this.waitingFor(null);
     const key = userKey(await driver.getSessionUser());
+    // 세션을 묻는 사이 버튼 요청(취소·확인·다시 열기)이 접수됐으면 상태는 그 요청의 것이다 (#75 리뷰).
+    if (this.state.phase !== 'login') return false;
     if (key === pending.previousUser) return this.waitingFor(SAME_ACCOUNT);
     this.waitingFor(null);
     if (!key) return false;
@@ -126,6 +128,13 @@ export class AccountSwitch {
       const project = await driver.projectEntry();
       if (userKey(await driver.getSessionUser()) !== key) throw new Error('확인 중 계정이 바뀌었습니다. 다시 확인해 주세요.');
 
+      // 여기부터 이전 계정의 대화·회수 기록을 지운다. 되돌릴 수 없으므로 먼저 남긴다 — 그 뒤로는
+      // 취소(이전 계정으로 재개)를 받지 않고 완료만 허용한다. 일부만 지운 상태를 이전 계정의 것으로
+      // 보고 재개하면 회수 기록을 잃은 PR 이 같은 질문을 다시 보낸다 (#75 리뷰).
+      const committed = { ...pending, cleanupStarted: true };
+      patchConfigFile({ accountSwitchPending: committed });
+      this.cfg.accountSwitchPending = committed;
+
       // 이전 계정의 대화/전송 회수/쿼터를 새 계정으로 넘기지 않는다.
       // 실패·크래시 시 pending을 남겨 일부만 정리된 상태로 실행하지 않는다.
       for (const ctx of listContexts(this.cfg)) {
@@ -159,6 +168,9 @@ export class AccountSwitch {
    * 재시작해도 리뷰를 막았다.
    */
   private async restore(driver: ChatGPTDriver, pending: Pending): Promise<void> {
+    if (pending.cleanupStarted) {
+      throw new Error('이전 계정의 대화·회수 기록 정리를 이미 시작해 취소할 수 없습니다. 새 계정으로 로그인해 변경을 마쳐 주세요.');
+    }
     // 사람이 로그인 창을 닫았으면 다시 띄운다 — 로그인은 프로필에 남아 있다.
     await driver.ensureAlive(false);
     let user = await driver.getSessionUser();
