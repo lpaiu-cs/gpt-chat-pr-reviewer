@@ -51,6 +51,20 @@ export class GenerationEndedError extends Error {
   }
 }
 
+/**
+ * 이어 쓰는 대화에서 리뷰에 쓸 추론 강도를 고를 수 없다 (Instant 뿐이거나 강도 없는 모델뿐).
+ *
+ * 모델은 대화마다 기억되므로 같은 대화로 다시 해도 결과가 같다. 일반 설정 실패(타임아웃 등)는
+ * 같은 대화에서 재시도하지만, 이것은 호출부가 새 대화로 넘어간다 — 그대로 두면 재시도 예산만
+ * 쓰고 2차 이후 라운드가 영영 멈췄다 (reelsmap#27·gpt-chat-pr-reviewer#73, 2026-12-16).
+ */
+export class ConversationReasoningError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConversationReasoningError';
+  }
+}
+
 export interface PromptAttachment { name: string; buffer: Buffer }
 
 /** 미전송 첨부만 찾는다. 대화에 이미 전송된 파일은 포함하지 않는다. 개편 화면은 "Remove <파일명>" 이다. */
@@ -1211,10 +1225,15 @@ export class ChatGPTDriver {
         });
         // 대화마다 모델과 단계 수가 다르므로 대화별 목록이 대시보드와 다른 탭을 바꾸면 안 된다.
         if (!continuing) this.reasoning.levels = levels;
+        if (!label && continuing) {
+          throw new ConversationReasoningError(
+            `이 대화에서는 ${requested}를 고를 수 없습니다 (선택 가능: ${levels.join(', ') || '없음'})`);
+        }
         if (!label) throw new Error(`선택 가능: ${levels.join(', ')}`);
         if (usedCurrent) console.log(chalk.yellow(`  ⚠ ${requested} 사용 불가 — 기존 대화의 ${label}로 진행합니다.`));
         return label;
       } catch (cause) {
+        if (cause instanceof ConversationReasoningError) throw cause;
         const reason = cause instanceof Error ? cause.message : String(cause);
         throw new Error(`추론 강도를 ${requested}로 맞추지 못했습니다 — 전송하지 않습니다: ${reason.split('\n')[0]}`, { cause });
       }

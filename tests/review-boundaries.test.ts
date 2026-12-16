@@ -12,7 +12,7 @@ import { parseGPTResponse } from '../src/parser.js';
 import { commentDigest } from '../src/poster.js';
 import type { AppConfig, PRContext } from '../src/types.js';
 import type { ChatGPTDriver, PromptAttachment } from '../src/chatgpt.js';
-import { findRoundBaseline, GenerationEndedError, ResponseTimeoutError } from '../src/chatgpt.js';
+import { ConversationReasoningError, findRoundBaseline, GenerationEndedError, ResponseTimeoutError } from '../src/chatgpt.js';
 
 const head = 'a'.repeat(40), base = 'b'.repeat(40);
 const diff = 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-old\n+new\n';
@@ -207,6 +207,32 @@ test('모델 설정 실패는 대화와 누적 횟수를 보존하고 같은 대
   assert.equal(f.ctx.conversationTurns, 2);
   assert.match(f.controls.prompts[1], /위 대화를 참조/);
   assert.equal(f.posts.length, 2);
+}));
+
+test('Instant 뿐인 기존 대화는 같은 라운드에서 새 대화로 넘어가 맥락을 실어 보낸다', async () => fixture(async f => {
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'posted');
+  const url = f.ctx.conversationUrl;
+  f.ctx.state = 'REVIEW_DUE';
+  f.driver.resumeChat = async target => target === url;
+  let opened = 0;
+  f.driver.startNewChat = async () => { opened++; };
+  const send = f.driver.sendAndCollect.bind(f.driver);
+  let attempts = 0;
+  f.driver.sendAndCollect = async (prompt, onSent, attachment, beforeSend) => {
+    if (++attempts === 1) {
+      assert.match(prompt, /위 대화를 참조/);
+      throw new ConversationReasoningError('이 대화에서는 Extra High를 고를 수 없습니다 (선택 가능: Instant)');
+    }
+    return send(prompt, (_url, reasoning, asked) => onSent('https://chatgpt.com/c/fresh', reasoning, asked), attachment, beforeSend);
+  };
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'posted');
+  assert.equal(attempts, 2);
+  assert.equal(opened, 1, '새 대화를 한 번 연다');
+  assert.equal(f.ctx.conversationUrl, 'https://chatgpt.com/c/fresh');
+  assert.equal(f.ctx.conversationTurns, 1, '새 대화의 누적은 처음부터 센다');
+  assert.doesNotMatch(f.controls.prompts[1], /위 대화를 참조/, '새 대화에는 맥락을 다시 싣는다');
+  assert.equal(f.posts.length, 2);
+  assert.equal(f.ctx.retryCount ?? 0, 0, '재시도 예산을 쓰지 않는다');
 }));
 
 test('사용자 템플릿에 라운드 마커가 없어도 실제 전송한 식별자로 회수한다', async () => fixture(async f => {

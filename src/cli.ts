@@ -772,12 +772,14 @@ program
             if (paused) console.log(chalk.green('    ▶ 재개'));
             paused = false;
             break;
-          case 'account-switch':
-            if (await accountSwitch.apply(it.action)) {
-              quotaUntil = 0;
-              await driver?.discoverReasoning();
-            }
+          case 'account-switch': {
+            const switched = await accountSwitch.apply(it.action);
+            if (switched) quotaUntil = 0;
+            // 새 계정이든 되돌린 이전 계정이든 실행을 다시 열었으면 추론 강도를 다시 읽는다. 계정 변경
+            // 중에 기동하면 기동 탐색을 건너뛰므로, 취소 뒤에 읽지 않으면 대시보드가 "확인 실패" 로 남았다.
+            if (switched || (it.action === 'cancel' && !accountSwitch.blocked)) await driver?.discoverReasoning();
             break;
+          }
           case 'skip-add':
             editList('skip', it.ref, true);
             break;

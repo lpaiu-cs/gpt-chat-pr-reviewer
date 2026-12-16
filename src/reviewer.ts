@@ -28,7 +28,9 @@ import {
   fetchDiffAt,
   ReviewValidationError,
 } from './github.js';
-import { ChatGPTDriver, GenerationEndedError, QuotaLimitError, ResponseTimeoutError, sameConversationUrl } from './chatgpt.js';
+import {
+  ChatGPTDriver, ConversationReasoningError, GenerationEndedError, QuotaLimitError, ResponseTimeoutError, sameConversationUrl,
+} from './chatgpt.js';
 import { parseGPTResponse, isAccessFailure, accessFailureReason } from './parser.js';
 import { postReviewToGitHub, commentDigest, type LiveComment } from './poster.js';
 import { loadInstructions } from './instructions.js';
@@ -1269,7 +1271,8 @@ async function askChatGPT(
   }
   const templateMarker = roundMarker(cfg, ctx, round);
   const marker = templateMarker ?? `Review request: ${ctx.owner}/${ctx.repo}#${ctx.prNumber} round ${round}`;
-  const prompt = bindPromptTarget(buildPrompt(cfg, ctx, round, instructions, continued), ctx, target,
+  // 이어 쓰는 대화인지에 따라 프롬프트가 다르다 — 새 대화에는 지난 지적의 스니펫까지 싣는다.
+  const promptFor = (continuing: boolean) => bindPromptTarget(buildPrompt(cfg, ctx, round, instructions, continuing), ctx, target,
     attachment ? `고정 diff 전문은 첨부 파일 ${attachment.name}에 있습니다 (${attachment.buffer.length}바이트).\n`
       + '첨부 파일을 끝까지 읽으세요 — 파일 보기 도구가 내용을 잘라 보여 주면 Python 등으로 전체를 읽으세요. '
       + '첨부를 열 수 없거나 끝까지 읽지 못했으면 위 형식의 ACCESS_FAILED로, 다 읽었지만 너무 커서 전부 검토할 수 없으면 '
@@ -1285,7 +1288,7 @@ async function askChatGPT(
 
   progress.phase('prompt'); // collectResponse 가 곧 'waiting' 으로 넘긴다
   let conversationUrl: string | undefined;
-  const raw = await driver.sendAndCollect(prompt, (url, reasoning, askedBefore) => {
+  const send = (continuing: boolean) => driver.sendAndCollect(promptFor(continuing), (url, reasoning, askedBefore) => {
     // **응답을 기다리기 전에** 저장한다. 여기가 이 변경의 핵심이다 — 대기 중에
     // 죽어도 다음 라운드가 그 대화로 복귀해 위의 중복 판별을 탈 수 있다.
     // 리뷰 대상도 같이 남긴다. 회수 판정은 "그때 그 diff 인가" 까지 봐야 한다.
@@ -1298,6 +1301,19 @@ async function askChatGPT(
       saveContext(cfg, ctx);
     }
   }, attachment, beforeSend);
+  let raw: string;
+  try {
+    raw = await send(continued);
+  } catch (e) {
+    if (!(continued && e instanceof ConversationReasoningError)) throw e;
+    // 모델은 대화마다 기억된다 — 이 대화에 쓸 강도가 없으면 같은 대화로 몇 번을 해도 같다.
+    // 전송 전에 멈췄으니 대화에 남은 것이 없고, 맥락은 새 대화용 프롬프트(스니펫 이월)가 넘긴다.
+    // 일반 설정 실패(타임아웃 등)는 위 throw 로 같은 대화에서 재시도한다.
+    console.log(chalk.yellow(`  ⚠ ${e.message} — 새 대화에서 리뷰합니다.`));
+    releaseConversation(ctx);
+    if (!opts.dryRun) saveContext(cfg, ctx);
+    raw = await send(await enterConversation(cfg, driver, ctx, round, opts));
+  }
 
   const saved = saveResponse(cfg, ctx, round, raw, {
     conversationUrl,
