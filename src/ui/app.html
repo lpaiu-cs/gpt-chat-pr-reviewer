@@ -321,10 +321,12 @@
     <div id="account-project" style="overflow-wrap:anywhere"></div>
     <p id="account-status" role="status" aria-live="polite"></p>
     <div class="dlg-f">
+      <button class="btn lg" id="btn-account-cancel" disabled>변경 취소</button>
       <button class="btn lg" id="btn-account-start">계정 변경 시작</button>
       <button class="btn lg on" id="btn-account-complete" disabled>로그인·프로젝트 확인</button>
     </div>
-    <div class="hint-s">이 창을 닫아도 계정 변경은 계속 대기합니다. 로그인과 프로젝트 확인 전에는 리뷰가 실행되지 않습니다.</div>
+    <div class="hint-s">이 창을 닫아도 계정 변경은 계속 대기합니다. 로그인과 프로젝트 확인 전에는 리뷰가 실행되지 않습니다.
+      계정을 바꾸지 않기로 했다면 이전 계정으로 로그인된 상태에서 <b>변경 취소</b>를 누르면 원래 프로젝트로 리뷰를 재개합니다.</div>
   </div>
 </dialog>
 
@@ -703,23 +705,26 @@ async function requestAccount(action) {
 }
 $('btn-account-start').addEventListener('click', () => requestAccount('start'));
 $('btn-account-complete').addEventListener('click', () => requestAccount('complete'));
+$('btn-account-cancel').addEventListener('click', () => requestAccount('cancel'));
 function renderAccount() {
   const state = snap && snap.accountSwitch || { phase: 'idle' };
   const phase = state.phase;
   const active = !['idle', 'complete'].includes(phase);
-  const busy = accountRequestPending || ['queued', 'opening', 'checking'].includes(phase);
+  const busy = accountRequestPending || ['queued', 'opening', 'checking', 'restoring'].includes(phase);
   const available = !!(snap && snap.accountSwitch && snap.mode !== 'observe');
   $('btn-account').disabled = !available;
   $('btn-account').textContent = active ? '계정 변경 중…' : '계정 변경';
   $('btn-account-start').disabled = !available || busy || (!snap.ready && !active);
   $('btn-account-start').textContent = phase === 'login' ? '로그인 창 다시 열기' : '계정 변경 시작';
   $('btn-account-complete').disabled = !available || busy || phase !== 'login';
+  $('btn-account-cancel').disabled = !available || busy || phase !== 'login';
   const messages = {
     idle: '계정과 프로젝트를 함께 변경합니다.',
     queued: '진행 중인 리뷰가 끝나기를 기다리고 있습니다.',
     opening: '로그인용 Chrome 창을 여는 중입니다.',
     login: 'Chrome에서 사용할 계정으로 로그인하고 리뷰 프로젝트 홈을 열어 주세요. 도착하면 자동으로 확인합니다.',
     checking: '새 계정과 프로젝트 접근을 확인하고 저장하는 중입니다.',
+    restoring: '이전 계정과 등록된 프로젝트를 확인하는 중입니다. 확인되면 리뷰를 재개합니다.',
     complete: '계정과 프로젝트 URL을 저장했습니다.' + (snap && snap.control.paused ? ' 리뷰는 일시정지 상태입니다.' : ' 리뷰를 재개합니다.'),
   };
   $('account-status').textContent = accountRequestError || state.error || messages[phase];
