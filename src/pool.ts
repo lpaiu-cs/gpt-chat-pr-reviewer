@@ -18,7 +18,7 @@ export interface RoundPoolOptions<T, Tab> {
    * 새 라운드를 시작해도 되는가 (중지·일시정지·쿼터·쌓인 제어 요청). **시작 직전마다** 본다 —
    * 탭을 빌리는 동안 옆 라운드가 한도에 걸리거나 중지 요청이 들어올 수 있다 (#53 리뷰).
    */
-  canStart: () => boolean;
+  canStart: (item: T) => boolean;
   /** 슬롯이 쓸 탭. 던지면 그 항목은 시작하지 않고 이번 fill 을 멈춘다 */
   lease: (slot: number) => Promise<Tab>;
   /** 도는 라운드가 하나도 없을 때 빌린 탭을 돌려준다 */
@@ -63,9 +63,12 @@ export function createRoundPool<T, Tab>(o: RoundPoolOptions<T, Tab>) {
     async fill(queue: T[]): Promise<number> {
       const total = queue.length;
       let started = 0;
-      while (queue.length > 0 && live.size < o.capacity() && o.canStart()) {
-        const item = queue[0];
-        if (live.has(o.key(item))) { queue.shift(); continue; }
+      while (queue.length > 0 && live.size < o.capacity()) {
+        // 새 질문을 보낼 수 없어도 그 뒤의 응답 회수·게시 복구는 진행한다.
+        const index = queue.findIndex(o.canStart);
+        if (index < 0) break;
+        const item = queue[index];
+        if (live.has(o.key(item))) { queue.splice(index, 1); continue; }
         let slot = 0;
         while (busy.has(slot)) slot++;
         let tab: Tab;
@@ -76,11 +79,11 @@ export function createRoundPool<T, Tab>(o: RoundPoolOptions<T, Tab>) {
           break;
         }
         // 빌리는 사이에 게이트가 닫혔다 — 그 항목은 큐에 남기고, 도는 것만 끝까지 둔다.
-        if (!o.canStart()) {
+        if (!o.canStart(item)) {
           if (live.size === 0) await o.release().catch(() => {}); // 방금 빌린 탭을 남기지 않는다
           break;
         }
-        queue.shift();
+        queue.splice(index, 1);
         start(item, slot, tab, total - queue.length - 1, total);
         started++;
       }

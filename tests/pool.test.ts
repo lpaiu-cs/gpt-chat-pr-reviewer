@@ -4,6 +4,20 @@ import { createRoundPool } from '../src/pool.js';
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
+test('강도 선택을 기다리는 항목은 남겨두고 뒤의 회수와 게시를 시작한다', async () => {
+  const started: string[] = [];
+  const pool = createRoundPool<string, number>({
+    key: s => s, capacity: () => 2, canStart: s => s !== 'new',
+    lease: async slot => slot, release: async () => {},
+    run: async item => { started.push(item); return 'posted'; }, settled: () => {},
+  });
+  const queue = ['new', 'recover', 'publish'];
+  assert.equal(await pool.fill(queue), 2);
+  await Promise.all(pool.rounds);
+  assert.deepEqual(started, ['recover', 'publish']);
+  assert.deepEqual(queue, ['new']);
+});
+
 test('슬롯이 비면 나머지 라운드를 기다리지 않고 바로 채운다', async () => {
   const finish = new Map<string, () => void>();
   const leased: number[] = [];

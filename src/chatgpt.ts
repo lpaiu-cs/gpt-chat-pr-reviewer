@@ -7,7 +7,7 @@
 
 import { chromium, errors, type BrowserContext, type Locator, type Page } from 'playwright';
 import chalk from 'chalk';
-import { isInstant, selectReasoning } from './reasoning.js';
+import { isInstant, levelName, selectReasoning } from './reasoning.js';
 import { progress } from './progress.js';
 import type { AppConfig } from './types.js';
 import { chatgptProjectId, validateProjectUrl, requireProjectUrl } from './config.js';
@@ -1197,9 +1197,8 @@ export class ChatGPTDriver {
       && !(await this.clearOwnDraft(input))) {
       throw new Error('입력창에 작성 중인 내용 또는 첨부가 있습니다 — 기존 초안을 보존합니다.');
     }
-    const requested = this.cfg.reasoningLevel;
-    if (isInstant(requested)) throw new Error('Instant로는 리뷰를 전송하지 않습니다. 다른 추론 강도를 선택하세요.');
-    const reasoning = await this.inputStep(`추론 강도 ${requested}`, async () => {
+    const configure = (requested: string) => this.inputStep(`추론 강도 ${requested}`, async () => {
+      if (isInstant(requested)) throw new Error('Instant로는 리뷰를 전송하지 않습니다. 다른 추론 강도를 선택하세요.');
       try {
         const continuing = !!parseConversationUrl(p.url());
         const { levels, label, usedCurrent } = await selectReasoning(p, composer, requested, {
@@ -1215,7 +1214,8 @@ export class ChatGPTDriver {
         throw new Error(`추론 강도를 ${requested}로 맞추지 못했습니다 — 전송하지 않습니다: ${reason.split('\n')[0]}`, { cause });
       }
     }, false);
-    console.log(chalk.dim(`  추론: ${reasoning}`));
+    let requested = this.cfg.reasoningLevel;
+    let reasoning = await configure(requested);
     try {
       if (attachment) {
         await this.inputStep(`고정 diff 첨부 (${attachment.buffer.length}바이트)`, async () => {
@@ -1242,7 +1242,15 @@ export class ChatGPTDriver {
       // 이번 라운드의 생성만 근거로 쓴다.
       this.sawGeneration = false;
       this.assertProjectPage(p);
-      await selectReasoning(p, composer, requested, { verify: reasoning });
+      // 첨부·입력 또는 메뉴 확인 중 대시보드에서 강도를 바꾸면 클릭 전에 다시 맞춘다.
+      do {
+        if (requested !== this.cfg.reasoningLevel) {
+          requested = this.cfg.reasoningLevel;
+          reasoning = await configure(requested);
+        }
+        await selectReasoning(p, composer, requested, { verify: reasoning });
+      } while (requested !== this.cfg.reasoningLevel);
+      console.log(chalk.dim(`  추론: ${reasoning}`));
       beforeSend?.();
       await this.inputStep('전송 버튼', () => this.clickSend(p));
       if (!(await this.inputStep('전송 확인', () => this.verifyPromptSent(p, input, lastUserBefore, beforeUserCount)))) {
@@ -1527,6 +1535,11 @@ export class ChatGPTDriver {
   private reasoning = { levels: [] as string[] };
 
   get reasoningLevels(): string[] { return this.reasoning.levels; }
+
+  get reasoningUnavailable(): boolean {
+    const level = levelName(this.cfg.reasoningLevel);
+    return isInstant(level) || (this.reasoningLevels.length > 0 && !this.reasoningLevels.includes(level));
+  }
 
   async discoverReasoning(): Promise<string[]> {
     const page = this.requirePage();

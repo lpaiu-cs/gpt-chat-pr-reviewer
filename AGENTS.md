@@ -59,6 +59,7 @@ skills/
 REVIEW_DUE ─ START_REVIEW → REVIEWING ─ POSTED_COMMENTS → AWAITING_AUTHOR
                               │ POSTED_CLEAN → CONVERGED (수렴)
                               │ QUOTA_EXCEEDED → QUOTA_BLOCKED ─ COOLDOWN_ELAPSED → REVIEW_DUE
+                              │ REVIEW_DEFERRED → REVIEW_DUE (새 질문에 필요한 강도 선택 대기)
                               └ REVIEW_FAILED → ERROR ─ RETRY → REVIEW_DUE
 AWAITING_AUTHOR ─ AUTHOR_RESPONDED(새 커밋 or 전체 resolve) → REVIEW_DUE
 CONVERGED ─ NEW_COMMITS → REVIEW_DUE
@@ -291,7 +292,10 @@ ReviewResult 를 만드는 곳에서 정하므로 수렴 판정·GitHub 이벤�
 시작과 계정 전환 때 프로젝트 홈에서 Latest를 우선해 슬라이더를 탐색한다. 대시보드에서 선택한
 이름을 `reasoningLevel`에 저장한다. 대화마다 단계 수와 위치가 달라 전송 직전에 실제 단계 이름을
 대조한다. 개별 대화의 목록으로 대시보드 선택지를 덮어쓰지 않는다. 저장한 이름이 프로젝트 홈의
-목록에 없으면 새 리뷰를 시작하지 않고 선택을 기다린다.
+목록에 없으면 새 질문만 보류한다. 대기열의 다른 항목에 있는 기존 응답 회수와 미확정 게시
+복구는 계속한다. 회수할 답이 없어 새 질문이 필요하면 `REVIEW_DEFERRED`로 대기열에 돌려놓고
+추론 강도를 사용할 수 있을 때까지 같은 회수를 반복하거나 재시도 횟수를 차감하지 않는다.
+첨부·입력 도중 설정을 변경하면 전송 직전 새 설정을 적용하고 다시 확인한다.
 
 맞춘 값(예: `Latest · Extra High (4/5)`)은 리뷰 본문에 표기한다. 회수·캐시 게시도 같은 값을 써야
 하므로 `pendingSend` 와 응답 사이드카에 같이 남긴다 (`ReviewTarget.reasoning`). 모르면

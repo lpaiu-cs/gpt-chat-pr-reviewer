@@ -184,6 +184,50 @@ test('실제 Chrome: 전송 실패 초안 회수와 첨부 완료 경계', async
       assert.equal(reasoning, 'Latest · Medium (2/3)');
       assert.equal(d.cfg.reasoningLevel, 'Extra High');
     });
+    await t.test('첨부 중 바꾼 설정을 전송에 반영하고 전송한 강도는 고정한다', async () => {
+      const d = await driver();
+      d.cfg.reasoningLevel = 'High';
+      d.fillPrompt = async (_p: unknown, text: string) => {
+        assert(await uploaded().isVisible());
+        assert.equal(await page.locator('#power-label').textContent(), 'High, 3 of 5.');
+        d.cfg.reasoningLevel = 'Extra High';
+        await input.fill(text);
+      };
+      d.clickSend = async () => {
+        assert.equal(await page.locator('#power-label').textContent(), 'Extra High, 4 of 5.');
+        d.cfg.reasoningLevel = 'Medium';
+      };
+      let reasoning = '';
+      await d.sendAndCollect(prompt, (_url: string, label: string) => { reasoning = label; }, file);
+      assert.equal(reasoning, 'Latest · Extra High (4/5)');
+    });
+    await t.test('설명이 붙은 모델 행에서도 원래 모델과 강도를 복원한다', async () => {
+      const d = await driver();
+      d.serverLastQuestion = async () => 'q1';
+      await setLevels(['Instant', 'High']);
+      await page.evaluate(url => {
+        history.pushState({}, '', url);
+        const current = document.querySelector<HTMLElement>('[role="menuitemradio"]')!;
+        const other = current.cloneNode() as HTMLElement;
+        current.innerHTML = '<div data-menu-row-content><span>Default</span><small>Recommended</small></div>';
+        other.innerHTML = '<div data-menu-row-content><span>Other</span><small>Beta</small></div>';
+        other.setAttribute('aria-checked', 'false');
+        current.after(other);
+        document.querySelector('[role="slider"]')!.setAttribute('aria-valuenow', '1');
+        document.getElementById('power-label')!.textContent = 'High, 2 of 2.';
+        for (const row of [current, other]) row.onclick = () => {
+          current.setAttribute('aria-checked', String(row === current));
+          other.setAttribute('aria-checked', String(row === other));
+          document.querySelector('[role="slider"]')!.setAttribute('aria-valuenow', '0');
+          document.getElementById('power-label')!.textContent = 'Instant, 1 of 2.';
+          document.body.dataset.clicks = (document.body.dataset.clicks ?? '') + (row === current ? 'D' : 'O');
+        };
+      }, entry.url.replace('/project', '/c/badge'));
+      d.clickSend = async () => assert.equal(await page.locator('body').getAttribute('data-clicks'), 'OD');
+      let reasoning = '';
+      await d.sendAndCollect(prompt, (_url: string, label: string) => { reasoning = label; });
+      assert.equal(reasoning, 'Default · High (2/2)');
+    });
     await t.test('입력 중 Instant로 돌아가면 전송 횟수를 세기 전에 중단한다', async () => {
       const d = await driver();
       d.fillPrompt = async (_p: unknown, text: string) => {

@@ -34,6 +34,7 @@ import {
   absorbReviewedMerge,
   syncPR,
   syncPRFromProbe,
+  canStartRound,
   runRound,
   type RoundOutcome,
 } from './reviewer.js';
@@ -634,7 +635,6 @@ program
 
     const levels = () => accountSwitch.blocked ? [] : driver?.reasoningLevels.filter(name => !isInstant(name)) ?? [];
     const rejectLevel = (name: string) => levels().includes(name) ? null : '현재 프로젝트에서 선택할 수 없는 추론 강도입니다.';
-    const unavailable = () => !!driver?.reasoningLevels.length && !levels().includes(levelName(cfg.reasoningLevel));
     const publishControl = (): void => {
       progress.control({
         mode: scope.mode,
@@ -985,8 +985,8 @@ program
       settled: (e, outcome) => settleRound(e, outcome),
       // 사이클 시작의 게이트와 같은 조건을 **라운드마다** 다시 본다 — 슬롯 채우기는 사이클 밖
       // (라운드 완료·--once 의 drain)에서도, 탭을 빌리는 대기 뒤에도 일어난다 (#53 리뷰).
-      canStart: () => !stopRequested && !paused && !accountSwitch.blocked && !unavailable() &&
-        intents.pending === 0 && Date.now() >= quotaUntil,
+      canStart: e => !stopRequested && !paused && !accountSwitch.blocked &&
+        intents.pending === 0 && Date.now() >= quotaUntil && canStartRound(cfg, driver, e.ctx, opts.dryRun),
       onLeaseError: (e, remaining) => {
         const why = (e instanceof Error ? e.message : String(e)).split('\n')[0];
         console.log(chalk.yellow(`  ⚠ 추가 탭 준비 실패 — ${remaining}건은 다음 스캔에서 다시 채웁니다: ${why}`));
@@ -1604,7 +1604,7 @@ program
       }
 
       // ── 일시정지: 감시·동기화는 계속하고 실행만 멈춘다 ──
-      if (paused || accountSwitch.blocked || unavailable()) {
+      if (paused || accountSwitch.blocked) {
         tally();
         if (queue.length > 0 && Date.now() - pauseNotified > HEARTBEAT_MS) {
           pauseNotified = Date.now();

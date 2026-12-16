@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { createContext, saveContext, loadContext, listContexts } from '../src/state/store.js';
-import { runRound, syncPR, applySyncEvents } from '../src/reviewer.js';
+import { canStartRound, runRound, syncPR, applySyncEvents } from '../src/reviewer.js';
 import { parseGPTResponse } from '../src/parser.js';
 import { commentDigest } from '../src/poster.js';
 import type { AppConfig, PRContext } from '../src/types.js';
@@ -92,6 +92,47 @@ test('고정 diff를 실제 전송하고 같은 head에만 게시한다', async 
   assert.equal(f.posts[0].commit_id, head);
   assert.match(f.posts[0].body, /추론 모델: Latest · Pro \(5\/5\)/);
   assert.equal(f.controls.attachments[0], undefined);
+}));
+
+test('추론 강도 사용 불가 시 새 질문은 막고 응답 회수와 게시 복구만 허용한다', async () => fixture(async f => {
+  const send = f.driver.sendAndCollect.bind(f.driver);
+  let answer = '';
+  f.driver.sendAndCollect = async (...args) => {
+    answer = await send(...args);
+    throw new GenerationEndedError('전송 후 응답 대기 중단');
+  };
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'failed');
+  let blocked = true;
+  Object.defineProperty(f.driver, 'reasoningUnavailable', { get: () => blocked });
+  const ready = () => applySyncEvents(f.cfg, f.ctx, { status: 'OPEN', headSha: head, baseRef: 'main' });
+  ready();
+  assert.equal(canStartRound(f.cfg, f.driver, createContext(pr)), false);
+  assert.equal(canStartRound(f.cfg, f.driver, f.ctx, true), false);
+  assert.equal(canStartRound(f.cfg, f.driver, f.ctx), true);
+  f.driver.resumeChat = async () => true;
+  f.driver.findRound = async () => null;
+  const missing = structuredClone(f.ctx);
+  assert.equal(await runRound(f.cfg, f.driver, missing), 'deferred');
+  const restored = loadContext(f.cfg, 'o', 'r', 1)!;
+  assert.equal(restored.state, 'REVIEW_DUE');
+  assert.equal(restored.retryCount, f.ctx.retryCount);
+  assert.equal(canStartRound(f.cfg, f.driver, restored), false);
+  blocked = false;
+  assert.equal(canStartRound(f.cfg, f.driver, restored), true);
+  blocked = true;
+  assert.equal(f.controls.prompts.length, 1);
+  f.driver.findRound = async () => 0;
+  f.driver.collectFrom = async () => answer;
+  f.controls.losePostResponse = true;
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'failed');
+  assert.ok(f.ctx.pendingReview);
+  assert.equal(f.ctx.pendingSend, undefined);
+  ready();
+  assert.equal(canStartRound(f.cfg, f.driver, f.ctx), true);
+  assert.equal(await runRound(f.cfg, f.driver, f.ctx), 'posted');
+  assert.equal(f.controls.prompts.length, 1);
+  assert.equal(f.posts.length, 1);
+  assert.match(f.posts[0].body, /Latest · Pro/);
 }));
 
 test('재시도 소진 후 25분 타임아웃도 재시작/완료 판정 가능한 회수 확인을 거쳐 재전송 없이 한 번 게시한다', async () => fixture(async f => {

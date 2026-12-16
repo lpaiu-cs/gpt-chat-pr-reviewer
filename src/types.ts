@@ -73,6 +73,7 @@ export type PREvent =
   | 'QUOTA_EXCEEDED'
   | 'COOLDOWN_ELAPSED'
   | 'REVIEW_FAILED'
+  | 'REVIEW_DEFERRED'
   | 'RETRY'
   | 'PR_CLOSED'
   | 'PR_REOPENED';

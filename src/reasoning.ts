@@ -25,28 +25,34 @@ export async function selectReasoning(
   const menu = page.locator('[role="menu"][data-state="open"]').filter({ has: page.locator('[data-reasoning-slider]') });
   const models = menu.locator('[role="menuitemradio"]');
   const checked = models.and(page.locator('[aria-checked="true"]'));
+  const enabled = models.and(page.locator(':not([aria-disabled="true"]):not([data-disabled]):not([disabled])'));
+  const namesOf = (rows: Locator) => rows.evaluateAll(els => els.map(el =>
+    (el.querySelector('[data-menu-row-content] span') ?? el).textContent?.trim() ?? ''));
   const modelName = async () => {
-    const name = await checked.evaluate(el =>
-      (el.querySelector('[data-menu-row-content] span') ?? el).textContent?.trim(), undefined, { timeout: 5000 });
-    if (!name) throw new Error('선택된 모델 이름을 읽지 못했습니다.');
-    return name;
+    const names = await namesOf(checked);
+    if (names.length !== 1 || !names[0]) throw new Error('선택된 모델 이름을 읽지 못했습니다.');
+    return names[0];
   };
-  const choose = async (item: Locator) => {
+  const choose = async (name: string) => {
     // 하위 메뉴가 닫혀 있어도 모델 행은 DOM에 남는다. 먼저 실제 선택 화면을 연다.
     const picker = menu.locator('[data-model-picker-view-toggle]');
     if (await picker.isVisible() && !await menu.getByRole('menuitemradio').count()) {
       await picker.click({ timeout: 5000 });
     }
+    const names = await namesOf(enabled);
+    const index = names.indexOf(name);
+    if (index < 0 || index !== names.lastIndexOf(name)) throw new Error('모델 선택지가 변경됐습니다.');
+    const item = enabled.nth(index);
     await item.click({ timeout: 5000 });
     if (!await menu.isVisible()) await button.click({ timeout: 5000 });
     await item.and(checked).waitFor({ state: 'attached', timeout: 5000 });
+    if (await modelName() !== name) throw new Error('선택한 모델이 변경됐습니다.');
   };
   await button.click({ timeout: 10_000 });
   try {
     // BitChord#13: 프로젝트 홈은 Latest 5단계, 기존 대화는 Default 6단계였다.
     // 기존 대화에서는 선택된 모델부터 확인한다. 강도가 없을 때만 같은 메뉴에서 모델을 바꾼다.
     await models.first().waitFor({ state: 'attached', timeout: 5000 });
-    const enabled = models.and(page.locator(':not([aria-disabled="true"]):not([data-disabled]):not([disabled])'));
     // 첨부나 입력 도중 모델이 바뀌었다면 클릭하지 않는다. 이 단계에서는 메뉴를 읽기만 한다.
     if (verify) {
       if (!await checked.and(enabled).count()) throw new Error('활성 모델 확인 실패');
@@ -57,13 +63,10 @@ export async function selectReasoning(
       }
       return { levels: current.levels, label };
     }
-    const latest = enabled.filter({ hasText: /^Latest$/i });
-    const standard = enabled.filter({ hasText: /^Default$/i });
-    const preferred = await latest.count() ? latest : await standard.count() ? standard : enabled.first();
-    if (!await enabled.count()) throw new Error('선택 가능한 모델이 없습니다.');
-    if ((!continuing || !await checked.and(enabled).count()) && !await preferred.and(checked).count()) {
-      await choose(preferred);
-    }
+    const names = await namesOf(enabled);
+    const preferred = names.find(n => /^Latest$/i.test(n)) ?? names.find(n => /^Default$/i.test(n)) ?? names[0];
+    if (!preferred) throw new Error('선택 가능한 모델이 없습니다.');
+    if (!await checked.and(enabled).count() || (!continuing && await modelName() !== preferred)) await choose(preferred);
     const adjust = async (wanted = requested, hint = known) => {
       if (await checked.isDisabled({ timeout: 5000 })) throw new Error('선택된 모델이 비활성화되어 있습니다.');
       const model = await modelName();
@@ -78,19 +81,15 @@ export async function selectReasoning(
     // Default 외에 명시적으로 선택할 수 있는 모델이 있는 메뉴도 있다.
     // 모두 불가능하면 원래 선택으로 돌아가고 실제로 가능한 강도를 알린다.
     const original = await modelName();
-    const byName = (name: string) => enabled.filter({ hasText: new RegExp('^' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$') });
-    const names = await enabled.evaluateAll(els => els.map(el => el.textContent?.trim() ?? ''));
-    const alternatives = [...new Set(['Latest', 'Default', ...names])].filter(name => name && name !== original && names.includes(name));
+    const alternatives = [...new Set([preferred, ...names])].filter(name => name && name !== original);
     let onlyInstant = result.levels.every(isInstant);
     for (const name of alternatives) {
-      const item = byName(name);
-      if (await item.count() !== 1 || !await item.isEnabled()) throw new Error('모델 선택지가 변경됐습니다.');
-      await choose(item);
+      await choose(name);
       const selected = await adjust();
       if (selected.label) return selected;
       onlyInstant &&= selected.levels.every(isInstant);
     }
-    if (await modelName() !== original) await choose(byName(original));
+    if (await modelName() !== original) await choose(original);
     if (isInstant(result.selected)) return { ...result, onlyInstant };
     // 모델을 바꿨다가 돌아오면 슬라이더가 초기화될 수 있다. 처음 강도를 다시 맞추고 검증한다.
     return { ...await adjust(result.selected, result.levels), usedCurrent: true };

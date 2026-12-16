@@ -60,6 +60,15 @@ function canRecoverResponse(cfg: AppConfig, ctx: PRContext): boolean {
     (sent.marker || roundMarker(cfg, ctx, sent.round)));
 }
 
+/** 프로젝트의 강도 제한은 새 질문에만 적용한다. dry-run은 항상 새 대화다. */
+export function canStartRound(cfg: AppConfig, driver: ChatGPTDriver | null, ctx: PRContext, dryRun = false): boolean {
+  if (!driver?.reasoningUnavailable) return true;
+  if (dryRun) return false;
+  if (ctx.pendingReview) return true;
+  // 한 번 회수해 보고 새 질문이 필요하다고 확인한 항목은 설정이 바뀔 때까지 기다린다.
+  return ctx.history.at(-1)?.event !== 'REVIEW_DEFERRED' && canRecoverResponse(cfg, ctx);
+}
+
 /** 구버전에서 재시도 횟수를 소진한 타임아웃도 회수한다. 로그의 다른 실패는 승격하지 않는다. */
 function restoreResponseRecovery(cfg: AppConfig, ctx: PRContext): void {
   if (canRecoverResponse(cfg, ctx) && !ctx.pendingSend!.recoverAfter && ctx.lastError?.startsWith('타임아웃 — ')) {
@@ -908,7 +917,9 @@ function liveComments(ctx: PRContext): LiveComment[] {
     .map((t) => ({ path: t.path, line: t.line, digest: t.digest }));
 }
 
-export type RoundOutcome = 'posted' | 'clean' | 'quota' | 'failed' | 'dry';
+class ReviewDeferredError extends Error {}
+
+export type RoundOutcome = 'posted' | 'clean' | 'quota' | 'failed' | 'deferred' | 'dry';
 
 export interface RunRoundOptions {
   dryRun?: boolean;
@@ -1212,6 +1223,9 @@ async function askChatGPT(
   if (!opts.dryRun && ctx.pendingSend?.recoverAfter) {
     throw new Error('기존 질문의 응답을 아직 확인하지 못했습니다');
   }
+  if (driver.reasoningUnavailable) {
+    throw new ReviewDeferredError(`프로젝트에서 ${cfg.reasoningLevel} 사용 불가 — 새 질문을 전송하지 않습니다.`);
+  }
 
   const continued = await enterConversation(cfg, driver, ctx, round, opts);
 
@@ -1486,6 +1500,14 @@ export async function runRound(
         ),
       );
       return 'quota';
+    }
+
+    if (e instanceof ReviewDeferredError) {
+      fire(ctx, 'REVIEW_DEFERRED', { note: e.message });
+      saveContext(cfg, ctx);
+      await removeReactionFromPullRequest(ctx, 'eyes');
+      console.log(chalk.yellow(`  ⏸ ${e.message}`));
+      return 'deferred';
     }
 
     // 타임아웃은 **환경 사정**이라 다시 시도하면 대개 풀린다. 파싱 실패·리뷰 거부
