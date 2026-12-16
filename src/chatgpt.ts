@@ -5,8 +5,9 @@
  * 최초 1회 수동 로그인 후 세션을 재사용한다.
  */
 
-import { chromium, type BrowserContext, type Locator, type Page } from 'playwright';
+import { chromium, errors, type BrowserContext, type Locator, type Page } from 'playwright';
 import chalk from 'chalk';
+import { isInstant, levelName, selectReasoning } from './reasoning.js';
 import { progress } from './progress.js';
 import type { AppConfig } from './types.js';
 import { chatgptProjectId, validateProjectUrl, requireProjectUrl } from './config.js';
@@ -44,7 +45,7 @@ export class ResponseTimeoutError extends Error {
  * 회수할 답이 없으면 다시 묻는다. 무기한 회수로 예약하지는 않는다.
  */
 export class GenerationEndedError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly stalledNode?: string) {
     super(message);
     this.name = 'GenerationEndedError';
   }
@@ -230,8 +231,8 @@ const ENDED_QUIET_MS = 60_000;
  */
 const MAX_RESPONSE_EXTENSIONS = 2;
 
-/** 서버가 생성 중이 아닐 때 한도 배너를 다시 확인하는 주기. */
-const QUOTA_RECHECK_MS = 30_000;
+/** 한도 또는 전송 실패 안내를 다시 확인하는 주기. */
+const BANNER_RECHECK_MS = 30_000;
 
 /** 전송 전, 진행 중인 생성이 끝나기를 기다리는 폴링 간격. */
 const IDLE_POLL_MS = 3_000;
@@ -795,6 +796,7 @@ export class ChatGPTDriver {
     if (!ctx) throw new Error('Browser not launched — call launch() first');
     const child = new ChatGPTDriver(this.cfg);
     child.ctx = ctx;
+    child.reasoning = this.reasoning;
     child.owned = false;
     child.turn = this.turn; // 차례는 탭이 아니라 브라우저 단위다
     child.page = await ctx.newPage();
@@ -1053,6 +1055,11 @@ export class ChatGPTDriver {
       // 원인과 주소를 **첫 줄에** 둔다 — 로그·상태는 첫 줄만, 그것도 앞에서 자른다.
       // Playwright 오류는 호출 기록이 여러 줄로 붙어, 뒤에 붙인 주소가 통째로 잘렸었다.
       const reason = (cause instanceof Error ? cause.message : String(cause)).split('\n')[0];
+      if (cause instanceof errors.TimeoutError && p.url() === 'https://chatgpt.com/') {
+        const result = await within(p.title().catch(() => ''), 3_000);
+        const title = typeof result === 'string' && result ? result : '제목 확인 불가';
+        throw new Error(`ChatGPT 홈에서 프로젝트 진입 시간 초과 (${title} · ${p.url()}) — ${reason}`, { cause });
+      }
       throw new Error(`ChatGPT 프로젝트에 진입하지 못했습니다: ${reason}`
         + ` (현재 주소: ${p.url()}) 데몬 종료 후 npm run dev -- setup 으로 프로젝트를 열어 다시 등록하고,`
         + ' 사이드바에 프로젝트가 보이도록 고정해 주세요.', { cause });
@@ -1072,7 +1079,7 @@ export class ChatGPTDriver {
   }
 
   /**
-   * 기존 대화로 복귀한다. 열지 못하면 false 를 반환한다 (호출부가 새 대화로 폴백).
+   * 기존 대화로 복귀한다. 대화를 찾지 못하면 false, 프로젝트 진입 자체가 실패하면 오류를 전파한다.
    *
    * 대화가 삭제됐거나 다른 계정의 것이면 ChatGPT 는 오류 문구를 띄우거나
    * 루트로 되돌린다. 둘 다 "복귀 실패" 로 취급해야 이전 대화에 이어 쓴 것처럼
@@ -1083,11 +1090,17 @@ export class ChatGPTDriver {
     const want = parseConversationUrl(url);
     if (!want) return false;
 
+    const navigate = !sameConversationUrl(p.url(), want);
+    const project = chatgptProjectId(want);
+    if (navigate && project) {
+      if (!this.cfg.chatgptProjectName?.trim() || project !== chatgptProjectId(this.cfg.chatgptProjectUrl ?? '')) return false;
+      // 프로젝트까지 못 갔으면 대화가 사라진 게 아니다. 실패를 삼키면 대화와 전송 기록을
+      // 버리고 같은 탭에서 프로젝트 진입을 곧바로 또 시도한다 (reelsmap#25).
+      await this.startNewChat();
+    }
     try {
-      if (!sameConversationUrl(p.url(), want)) {
-        if (chatgptProjectId(want)) {
-          if (chatgptProjectId(want) !== chatgptProjectId(this.cfg.chatgptProjectUrl ?? '')) return false;
-          await this.startNewChat();
+      if (navigate) {
+        if (project) {
           const id = new URL(want).pathname.split('/c/')[1];
           // 개편 사이드바는 프로젝트 아래에도 같은 대화 링크를 둔다 — 접혀 숨은 쪽을 집지 않는다.
           const link = p.locator(`a[href$="/c/${id}"]:visible`).first();
@@ -1162,6 +1175,7 @@ export class ChatGPTDriver {
     prompt: string,
     onSent?: (conversationUrl: string | null, reasoning: string, askedBefore: string | null) => void,
     attachment?: PromptAttachment,
+    beforeSend?: () => void,
   ): Promise<string> {
     const p = this.requirePage();
 
@@ -1188,10 +1202,25 @@ export class ChatGPTDriver {
       && !(await this.clearOwnDraft(input))) {
       throw new Error('입력창에 작성 중인 내용 또는 첨부가 있습니다 — 기존 초안을 보존합니다.');
     }
-    const reasoning = await this.inputStep('추론 강도 최대', () => this.maximizeReasoning(p, composer).catch((cause) => {
-      throw new Error(`추론 강도를 최대로 맞추지 못했습니다 — 전송하지 않습니다: ${String(cause?.message ?? cause).split('\n')[0]}`, { cause });
-    }), false);
-    console.log(chalk.dim(`  추론: ${reasoning}`));
+    const configure = (requested: string) => this.inputStep(`추론 강도 ${requested}`, async () => {
+      if (isInstant(requested)) throw new Error('Instant로는 리뷰를 전송하지 않습니다. 다른 추론 강도를 선택하세요.');
+      try {
+        const continuing = !!parseConversationUrl(p.url());
+        const { levels, label, usedCurrent } = await selectReasoning(p, composer, requested, {
+          known: this.reasoning.levels, continuing,
+        });
+        // 대화마다 모델과 단계 수가 다르므로 대화별 목록이 대시보드와 다른 탭을 바꾸면 안 된다.
+        if (!continuing) this.reasoning.levels = levels;
+        if (!label) throw new Error(`선택 가능: ${levels.join(', ')}`);
+        if (usedCurrent) console.log(chalk.yellow(`  ⚠ ${requested} 사용 불가 — 기존 대화의 ${label}로 진행합니다.`));
+        return label;
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause);
+        throw new Error(`추론 강도를 ${requested}로 맞추지 못했습니다 — 전송하지 않습니다: ${reason.split('\n')[0]}`, { cause });
+      }
+    }, false);
+    let requested = this.cfg.reasoningLevel;
+    let reasoning = await configure(requested);
     try {
       if (attachment) {
         await this.inputStep(`고정 diff 첨부 (${attachment.buffer.length}바이트)`, async () => {
@@ -1218,6 +1247,16 @@ export class ChatGPTDriver {
       // 이번 라운드의 생성만 근거로 쓴다.
       this.sawGeneration = false;
       this.assertProjectPage(p);
+      // 첨부·입력 또는 메뉴 확인 중 대시보드에서 강도를 바꾸면 클릭 전에 다시 맞춘다.
+      do {
+        if (requested !== this.cfg.reasoningLevel) {
+          requested = this.cfg.reasoningLevel;
+          reasoning = await configure(requested);
+        }
+        await selectReasoning(p, composer, requested, { verify: reasoning });
+      } while (requested !== this.cfg.reasoningLevel);
+      console.log(chalk.dim(`  추론: ${reasoning}`));
+      beforeSend?.();
       await this.inputStep('전송 버튼', () => this.clickSend(p));
       if (!(await this.inputStep('전송 확인', () => this.verifyPromptSent(p, input, lastUserBefore, beforeUserCount)))) {
         throw new Error('프롬프트가 전송되지 않았습니다 — 입력창·전송 버튼 상태를 확인하세요');
@@ -1336,6 +1375,14 @@ export class ChatGPTDriver {
     return this.collectResponse(this.requirePage(), timeoutMs, asked);
   }
 
+  /** 탭을 다시 열면 전송 실패 안내가 사라진다. 같은 중간 노드에서 멈췄는지 서버에서 다시 확인한다. */
+  async stillAtStalledNode(node: string): Promise<boolean> {
+    const conv = await this.serverConversation(this.requirePage());
+    const last = conv?.current_node && conv.mapping?.[conv.current_node]?.message;
+    if (!last) throw new Error('전송 실패 이후 서버 기록을 확인하지 못해 재전송을 보류합니다.');
+    return conv.current_node === node && last.status === 'finished_successfully' && last.end_turn === false;
+  }
+
   /**
    * 보내기 전 서버 기록의 마지막 질문 id — 답을 받을 때 이번 질문을 가르는 기준이다 (`judgeServerAnswer`).
    * 새 대화(프로젝트 화면)면 null 이다. 이어 쓰는 대화의 기록을 못 읽으면 **보내지 않는다** — 기준 없이
@@ -1412,11 +1459,19 @@ export class ChatGPTDriver {
    * 같은 사고가 그쪽에서 재발했다. 그래서 수집을 하나로 합친다 — 갈라져 있으면
    * 다음 판정이 또 `body.innerText` 로 시작한다.
    */
-  private async uiTextTail(page: Page): Promise<string> {
+  private async uiTextTail(page: Page, afterLastUser = false): Promise<string> {
     return page
-      .evaluate(() => {
+      .evaluate((latest) => {
         try {
           const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          if (latest) {
+            // 지난 턴의 전송 실패나 사이드바 문구가 이번 생성의 중단 근거가 되어서는 안 된다.
+            const user = [...document.querySelectorAll(
+              '[data-message-author-role="user"], [data-chatgpt-search-unit-key$=":user"], [data-user-message-bubble]',
+            )].at(-1);
+            if (!user) return '';
+            walker.currentNode = user;
+          }
           let out = '';
           let node: Text | null;
           while ((node = walker.nextNode() as Text | null)) {
@@ -1448,10 +1503,8 @@ export class ChatGPTDriver {
             if (out.length > 5000) break;
           }
           return out.slice(-4000);
-        } catch {
-          return (document.body.innerText ?? '').slice(-4000);
-        }
-      })
+        } catch { return ''; } // 메시지를 제외하지 못하면 diff 본문의 오류 예시를 안내로 오인한다.
+      }, afterLastUser)
       .catch(() => '');
   }
 
@@ -1465,41 +1518,48 @@ export class ChatGPTDriver {
     return null;
   }
 
-  /** 타임아웃으로 입력을 겹쳐 실행하지 않는다. 느린 호출은 경고만 남긴다. */
   /**
-   * 추론 강도를 최대로 올리고 표기용 이름을 돌려준다 (예: "Latest · Pro (5/5)").
-   *
-   * 개편 화면의 기본값은 추론 없는 Instant 였다 — 개편 뒤 51,012자 diff 가 20초 만에
-   * approve 로 게시됐다 (개편 전 150~1,084초). 모델은 대화마다 기억돼 이어 쓰는 대화는
-   * 만든 때의 설정으로 돌아가므로 **전송마다** 맞춘다. 못 맞추면 호출부가 보내지 않는다.
+   * reelsmap#25: 전송 실패 안내가 뜬 뒤에도 서버는 4시간 넘게 IS_STREAMING이었다.
+   * 안내가 있고 이번 질문의 마지막 기록이 끝난 중간 단계일 때만 정체를 잰다.
+   * 긴 추론, 기록 조회 실패, 직전 질문, 최종 답은 이 경로에서 건드리지 않는다.
    */
-  private async maximizeReasoning(p: Page, composer: Locator): Promise<string> {
-    await composer.getByRole('button', { name: 'Select ChatGPT model', exact: true }).click({ timeout: 10_000 });
-    const menu = p.locator('[role="menu"][data-state="open"]').filter({ has: p.locator('[data-reasoning-slider]') });
+  private async deliveryTimeoutNode(page: Page, asked: AskedAfter): Promise<string | null> {
+    if (asked.askedBefore === undefined || this.pageRetired) return null;
+    const hint = await within(this.uiTextTail(page, true).catch(() => ''), SCREEN_PEEK_TIMEOUT_MS);
+    if (hint === TIMED_OUT || !/Message delivery timed out\.\s+Please try again\.\s+Retry\b/.test(hint)) return null;
+    const conv = await this.serverConversation(page);
+    if (!conv?.current_node || this.netInFlight) return null;
+    const { questionId, answer } = lastExchange(conv);
+    if (!questionId || questionId === asked.askedBefore || answer?.end_turn) return null;
+    const last = conv.mapping?.[conv.current_node]?.message;
+    return last?.author?.role === 'assistant' && last.status === 'finished_successfully' && last.end_turn === false
+      ? conv.current_node : null;
+  }
+
+  // 탭마다 메뉴는 다르지만 계정별로 탐색한 위치 힌트는 공유한다.
+  private reasoning = { levels: [] as string[] };
+
+  get reasoningLevels(): string[] { return this.reasoning.levels; }
+
+  get reasoningUnavailable(): boolean {
+    const level = levelName(this.cfg.reasoningLevel);
+    return isInstant(level) || (this.reasoningLevels.length > 0 && !this.reasoningLevels.includes(level));
+  }
+
+  async discoverReasoning(): Promise<string[]> {
+    const page = this.requirePage();
+    this.assertProjectPage(page);
+    const composer = page.locator(this.cfg.selectors.textInput).first().locator('xpath=ancestor::form[1]');
+    this.reasoning.levels = [];
     try {
-      const power = menu.locator('[data-reasoning-slider]');
-      const slider = menu.locator('[role="slider"]');
-      await power.focus({ timeout: 5_000 });
-      const value = async (attr: string) => Number(await slider.getAttribute(attr, { timeout: 5_000 }));
-      const max = await value('aria-valuemax');
-      for (let step = 0; step <= max; step++) {
-        const now = await value('aria-valuenow');
-        if (now >= max) break;
-        await p.keyboard.press('ArrowRight');
-        for (let t = 0; t < 20 && await value('aria-valuenow') === now; t++) await p.waitForTimeout(100);
-      }
-      const now = await value('aria-valuenow');
-      if (!(max > 0) || now !== max) throw new Error(`슬라이더 ${now}/${max}`);
-      const [desc] = await power.evaluate((el) => (el.getAttribute('aria-describedby') ?? '').split(/\s+/)
-        .map((id) => document.getElementById(id)?.textContent?.trim() ?? ''));
-      const level = /^(.+?), (\d+) of (\d+)/.exec(desc ?? '');
-      const checked = menu.locator('[role="menuitemradio"][aria-checked="true"]');
-      const model = (await checked.count()) ? (await checked.first().textContent())?.trim() : '';
-      const label = level ? `${level[1]} (${level[2]}/${level[3]})` : `${now + 1}/${max + 1}`;
-      return model ? `${model} · ${label}` : label;
-    } finally {
-      if (await menu.count()) await p.keyboard.press('Escape');
+      const { levels, label } = await selectReasoning(page, composer, this.cfg.reasoningLevel);
+      this.reasoning.levels = levels;
+      console.log(chalk.dim(`  프로젝트 추론 강도: ${levels.join(' / ')}`));
+      if (!label) console.log(chalk.yellow(`  ⚠ ${this.cfg.reasoningLevel} 사용 불가 — 대시보드에서 추론 강도를 선택하세요.`));
+    } catch (e) {
+      console.log(chalk.yellow(`  ⚠ 추론 강도 탐색 실패 — 전송 전에 다시 확인합니다: ${String(e).split('\n')[0]}`));
     }
+    return this.reasoning.levels;
   }
 
   /**
@@ -1528,6 +1588,7 @@ export class ChatGPTDriver {
     return !after.text && after.files.length === 0;
   }
 
+  /** 타임아웃으로 입력을 겹쳐 실행하지 않는다. 느린 호출은 경고만 남긴다. */
   private async inputStep<T>(label: string, action: () => Promise<T>, reportCompletion = true): Promise<T> {
     const since = Date.now();
     const timer = setTimeout(() => console.log(chalk.yellow(`  ⚠ ${label} 10초째 진행 중`)), 10_000);
@@ -1705,7 +1766,8 @@ export class ChatGPTDriver {
     let sawStreaming = false;
     let quietSince: number | null = null;
     let unreadSince: number | null = null;
-    let lastQuotaCheckAt = t0;
+    let lastBannerCheckAt = t0;
+    let stalled: { node: string; since: number } | undefined;
     let lastLogAt = t0;
     let lastPhase = '';
     const span = (ms: number): string => ms < 60_000 ? `${Math.ceil(ms / 1000)}초` : `${Math.round(ms / 60_000)}분`;
@@ -1743,9 +1805,21 @@ export class ChatGPTDriver {
       // stream_status 만 막힌 채 추론이 진행 중이면 끝난 것으로 접어 정상 응답을 버린다 (#68 리뷰).
       const quiet = status === 'COMPLETE' && !unread && this.netInFlight === 0;
       quietSince = quiet ? (quietSince ?? Date.now()) : null;
-      if (!streaming && Date.now() - lastQuotaCheckAt >= QUOTA_RECHECK_MS) {
-        lastQuotaCheckAt = Date.now();
-        await quota();
+      if (!streaming || this.netInFlight) stalled = undefined;
+      if (Date.now() - lastBannerCheckAt >= BANNER_RECHECK_MS) {
+        lastBannerCheckAt = Date.now();
+        if (!streaming) await quota();
+        else if (!this.netInFlight) {
+          const node = await this.deliveryTimeoutNode(page, asked);
+          if (!node) stalled = undefined;
+          else if (stalled?.node !== node) stalled = { node, since: Date.now() };
+          else if (Date.now() - stalled.since >= ENDED_QUIET_MS) {
+            throw new GenerationEndedError(
+              'ChatGPT 전송 시간 초과 (Message delivery timed out) — 서버가 생성 중으로 표시되지만 중간 기록이 1분 이상 그대로입니다. 재시도 때 늦은 답을 먼저 확인합니다.',
+              node,
+            );
+          }
+        }
       }
       if (quietSince !== null && Date.now() - quietSince >= ENDED_QUIET_MS) {
         await quota();

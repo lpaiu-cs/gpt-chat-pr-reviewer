@@ -116,6 +116,13 @@ test('이미 열린 빈 프로젝트 홈은 전체 로딩 없이 재사용한다
   await assert.rejects(driver.startNewChat(), /프로젝트에 진입/);
 });
 
+test('프로젝트 진입 오류를 기존 대화의 유실로 처리하지 않는다', async () => {
+  const driver = new ChatGPTDriver({ ...cfg(), chatgptProjectUrl: PROJECT, chatgptProjectName: 'Reviews' }) as any;
+  driver.page = { url: () => 'https://chatgpt.com/' };
+  driver.startNewChat = async () => { throw new Error('홈 로딩 실패'); };
+  await assert.rejects(driver.resumeChat(PROJECT.replace('/project', '/c/1234')), /홈 로딩 실패/);
+});
+
 test('프로젝트 이름 변경 리다이렉트는 같은 대화와 캐시를 유지한다', async () => {
   const old = PROJECT.replace('/project', '/c/1234');
   const renamed = old.replace('/c/', '-pr-jadong-ribyu/c/');

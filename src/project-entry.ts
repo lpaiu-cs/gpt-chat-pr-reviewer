@@ -1,7 +1,9 @@
-import type { Page } from 'playwright';
+import { errors, type Page } from 'playwright';
 import { chatgptProjectId, requireProjectUrl } from './config.js';
 
 export interface ProjectEntry { url: string; name: string }
+
+const CHAT_HOME = 'https://chatgpt.com/';
 
 export async function readProjectEntry(page: Page, input: string): Promise<ProjectEntry> {
   const url = requireProjectUrl(page.url());
@@ -21,16 +23,29 @@ export async function enterProject(page: Page, entry: ProjectEntry, input: strin
   const editor = page.locator(input).first();
   const onHome = () => chatgptProjectId(page.url()) === expected && /\/project\/?$/.test(new URL(page.url()).pathname);
   if (!onHome() || !(await editor.isVisible())) {
-    if (!page.url().startsWith('https://chatgpt.com/') || !(await editor.isVisible())) {
-      await page.goto('https://chatgpt.com/', { waitUntil: 'domcontentloaded', timeout: 30_000 });
-      await editor.waitFor({ state: 'visible', timeout: 15_000 });
+    const onLanding = () => page.url().startsWith(CHAT_HOME) && new URL(page.url()).pathname === '/';
+    if (!page.url().startsWith(CHAT_HOME) || (!onLanding() && !(await editor.isVisible()))) {
+      await page.goto(CHAT_HOME, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     }
     const openSidebar = page.getByRole('button', { name: /^(Open sidebar|사이드바 열기)$/i });
-    if (await openSidebar.isVisible()) await openSidebar.press('Enter');
     // 2026-09 개편 사이드바는 행에 프로젝트 ID 가 붙는다 — 그때는 ID 로 찾는다. 프로젝트 홈에는
     // 이름이 같은 버튼(제목)이 하나 더 있어 이름으로는 둘이 걸린다. 옛 사이드바는 이름뿐이다.
     const byId = page.locator(`[data-app-action-sidebar-project-id="${expected}"]`);
     const byName = page.getByRole('button', { name: entry.name, exact: true });
+    if (onLanding()) {
+      // 새 탭은 DOMContentLoaded 직후라 아직 입력창이 없을 수 있다. 로딩을 끊지 말고
+      // 사이드바만 먼저 준비돼도 진행한다. 홈 자체가 뜨지 않을 때만 한 번 다시 연다.
+      const ready = editor.or(byId).or(byName).or(openSidebar).filter({ visible: true }).first();
+      const wait = () => ready.waitFor({ state: 'visible', timeout: 15_000 });
+      try { await wait(); }
+      catch (cause) {
+        if (!(cause instanceof errors.TimeoutError) || !onLanding()) throw cause;
+        console.warn('  ⚠ ChatGPT 홈에 입력창과 사이드바가 뜨지 않아 한 번 다시 엽니다.');
+        await page.goto(CHAT_HOME, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+        await wait();
+      }
+    }
+    if (await openSidebar.isVisible()) await openSidebar.press('Enter');
     try { await byId.or(byName).first().waitFor({ state: 'visible', timeout: 15_000 }); }
     catch (cause) {
       const visible = await page.locator('[data-sidebar-item][role="button"], [data-app-action-sidebar-project-row], a[href*="/g/g-p-"]').allTextContents();

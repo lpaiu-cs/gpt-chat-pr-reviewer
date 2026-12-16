@@ -31,6 +31,7 @@ export const TRANSITIONS: Record<PRState, Partial<Record<PREvent, PRState>>> = {
     POSTED_CLEAN: 'CONVERGED',
     QUOTA_EXCEEDED: 'QUOTA_BLOCKED',
     REVIEW_FAILED: 'ERROR',
+    REVIEW_DEFERRED: 'REVIEW_DUE',
     PR_CLOSED: 'CLOSED',
   },
   AWAITING_AUTHOR: {

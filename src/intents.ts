@@ -47,6 +47,7 @@ export type Intent =
    * 새 탭을 열고, 줄이면 도는 수가 그 아래로 내려갈 때까지 새로 시작하지 않는다.
    */
   | { kind: 'concurrency-set'; value: number }
+  | { kind: 'reasoning-set'; value: string }
   /**
    * 데몬 종료. **`INTENT_KINDS` 에 없다 — `/api/intent` 로는 들어올 수 없다.**
    * 전용 엔드포인트(`/api/shutdown`)만 만들 수 있다. 이유는 아래 참고.
@@ -77,6 +78,7 @@ export const INTENT_KINDS: Intent['kind'][] = [
   'pause',
   'resume',
   'concurrency-set',
+  'reasoning-set',
 ];
 
 class IntentQueue {

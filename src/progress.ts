@@ -151,6 +151,8 @@ export interface ControlState {
   prioritized: string[];
   /** 동시에 돌릴 라운드 수 (0 = 제한 없음) */
   concurrency: number;
+  reasoningLevel?: string;
+  reasoningLevels?: string[];
 }
 
 export interface Snapshot {

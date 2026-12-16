@@ -59,6 +59,7 @@ skills/
 REVIEW_DUE ─ START_REVIEW → REVIEWING ─ POSTED_COMMENTS → AWAITING_AUTHOR
                               │ POSTED_CLEAN → CONVERGED (수렴)
                               │ QUOTA_EXCEEDED → QUOTA_BLOCKED ─ COOLDOWN_ELAPSED → REVIEW_DUE
+                              │ REVIEW_DEFERRED → REVIEW_DUE (새 질문에 필요한 강도 선택 대기)
                               └ REVIEW_FAILED → ERROR ─ RETRY → REVIEW_DUE
 AWAITING_AUTHOR ─ AUTHOR_RESPONDED(새 커밋 or 전체 resolve) → REVIEW_DUE
 CONVERGED ─ NEW_COMMITS → REVIEW_DUE
@@ -282,13 +283,21 @@ ReviewResult 를 만드는 곳에서 정하므로 수렴 판정·GitHub 이벤�
 
 ## 추론 강도
 
-**전송마다 추론 강도를 최대로 맞추고, 못 맞추면 보내지 않는다** (`maximizeReasoning`).
-2026-09 개편 화면의 기본값은 추론 없는 Instant 였고, 개편 뒤 리뷰가 전부 그걸로 돌았다 —
-51,012자 diff 가 20초 만에 approve 로 게시됐다 (개편 전 응답 150~1,084초). 모델은
-**대화마다** 기억되므로 이어 쓰는 대화는 만든 때의 설정으로 돌아간다. 한 번 맞춰 두는
-것으로는 안 된다.
+**기존 대화의 모델을 우선하고, 매 전송 전에 설정한 추론 강도를 확인한다** (`selectReasoning`).
+기존 모델이 강도를 지원하지 않으면 같은 대화에서 다른 모델을 확인한다. 모두 지원하지
+않으면 원래 모델과 강도를 복원해 확인한다. **Instant로 전송하지 않는다.** 입력·첨부 후
+클릭 직전에 모델이나 강도가 바뀌었거나 확인할 수 없으면 전송하지 않는다.
+기본값은 리뷰 시간을 고려해 Extra High(xhigh)로 둔다.
 
-맞춘 값(예: `Latest · Pro (5/5)`)은 리뷰 본문에 표기한다. 회수·캐시 게시도 같은 값을 써야
+시작과 계정 전환 때 프로젝트 홈에서 Latest를 우선해 슬라이더를 탐색한다. 대시보드에서 선택한
+이름을 `reasoningLevel`에 저장한다. 대화마다 단계 수와 위치가 달라 전송 직전에 실제 단계 이름을
+대조한다. 개별 대화의 목록으로 대시보드 선택지를 덮어쓰지 않는다. 저장한 이름이 프로젝트 홈의
+목록에 없으면 새 질문만 보류한다. 대기열의 다른 항목에 있는 기존 응답 회수와 미확정 게시
+복구는 계속한다. 회수할 답이 없어 새 질문이 필요하면 `REVIEW_DEFERRED`로 대기열에 돌려놓고
+추론 강도를 사용할 수 있을 때까지 같은 회수를 반복하거나 재시도 횟수를 차감하지 않는다.
+첨부·입력 도중 설정을 변경하면 전송 직전 새 설정을 적용하고 다시 확인한다.
+
+맞춘 값(예: `Latest · Extra High (4/5)`)은 리뷰 본문에 표기한다. 회수·캐시 게시도 같은 값을 써야
 하므로 `pendingSend` 와 응답 사이드카에 같이 남긴다 (`ReviewTarget.reasoning`). 모르면
 (구버전 기록) 표기하지 않는다 — 추측한 값을 적지 않는다.
 

@@ -41,6 +41,49 @@ function rig(t: TestContext, server: (path: string, elapsed: number) => unknown,
 
 const status = (path: string, value: string) => path.endsWith('/stream_status') ? { status: value } : null;
 
+const deliveryTimeout = 'You said: Message delivery timed out. Please try again. Retry ChatGPT can make mistakes.';
+function intermediate(node = 'thought', q = 'q') {
+  return { current_node: node, mapping: {
+    [q]: { message: { author: { role: 'user' } } },
+    [node]: { parent: q, message: { author: { role: 'assistant' }, status: 'finished_successfully',
+      end_turn: false, content: { content_type: 'thoughts' } } },
+  } };
+}
+
+test('전송 실패 안내와 같은 중간 노드가 1분 이상 지속되면 생성 중으로 고착된 대기를 끝낸다', async t => {
+  const r = rig(t, path => status(path, 'IS_STREAMING') ?? intermediate());
+  r.driver.uiTextTail = async () => deliveryTimeout;
+  await assert.rejects(r.collect(), (e: Error) => e instanceof GenerationEndedError && e.stalledNode === 'thought');
+  assert.ok(r.elapsed() >= 60_000 && r.elapsed() < 150_000);
+  r.driver.page = {};
+  r.driver.serverConversation = async () => intermediate();
+  assert.equal(await r.driver.stillAtStalledNode('thought'), true);
+  r.driver.serverConversation = async () => record(sentAt);
+  assert.equal(await r.driver.stillAtStalledNode('thought'), false);
+  r.driver.serverConversation = async () => null;
+  await assert.rejects(r.driver.stillAtStalledNode('thought'), /재전송을 보류/);
+});
+
+test('전송 실패 문구만으로는 생성 종료나 완료를 판정하지 않는다', async t => {
+  for (const kind of ['진행', '일시적 안내', '요청 중', '이전 질문', '조회 실패', '완료 답', '안내 없음']) {
+    const r = rig(t, (path, ms) => {
+      if (ms >= 180_000) return status(path, 'COMPLETE') ?? record(sentAt, '최종 답');
+      if (path.endsWith('/stream_status')) return { status: 'IS_STREAMING' };
+      switch (kind) {
+        case '진행': return intermediate(String(ms));
+        case '이전 질문': return intermediate('thought', 'prev');
+        case '조회 실패': return null;
+        case '완료 답': return record(sentAt, '생성 중에는 받지 않는다');
+        default: return intermediate();
+      }
+    });
+    if (kind === '요청 중') r.driver.netInFlight = 1;
+    if (kind !== '안내 없음') r.driver.uiTextTail = async () =>
+      kind === '일시적 안내' && r.elapsed() >= 80_000 ? '' : deliveryTimeout;
+    assert.equal(await r.collect(), '최종 답', kind);
+  }
+});
+
 // 9차가 7차의 답을 게시했던 모양 — 화면은 남의 노드를 끝난 답으로 읽었다. 이제 화면은 답의 출처가 아니다.
 test('서버가 생성 중이면 기다렸다가, 끝나면 기록의 이번 답을 받는다', async (t) => {
   const phases: string[] = [];
