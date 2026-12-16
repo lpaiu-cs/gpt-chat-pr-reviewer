@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
@@ -195,6 +196,131 @@ test('계정 변경은 이전 계정 확인 후 취소할 수 있고, 자동 확
     assert.equal(row.conversationUrl, ctx.conversationUrl);
     assert.equal(row.quotaRetryAt, ctx.quotaRetryAt);
     assert.equal(new AccountSwitch(loadConfig(), () => driver).blocked, false, '재시작해도 다시 막지 않는다');
+  } finally {
+    progress.enabled = false;
+    intents.drain();
+    process.chdir(cwd);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('이전 계정 정리를 시작한 전환은 취소를 받지 않고 완료만 받는다 (#75 리뷰)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'review-account-commit-'));
+  const cwd = process.cwd();
+  process.chdir(dir);
+  progress.enabled = true;
+  const old = { id: 'old-id', email: 'old@example.test' };
+  const fresh = { id: 'new-id', email: 'new@example.test' };
+  let user = old;
+  const oldProject = { url: 'https://chatgpt.com/g/g-p-1234-old/project', name: 'Old project' };
+  const nextProject = { url: 'https://chatgpt.com/g/g-p-5678-new/project', name: 'New project' };
+  writeFileSync('pr-review.config.json', JSON.stringify({ chatgptProjectUrl: oldProject.url, chatgptProjectName: oldProject.name }));
+  const cfg = { ...loadConfig(), dataDir: path.join(dir, 'data') };
+  const driver = {
+    getSessionUser: async () => user,
+    openAccountBrowser: async () => {},
+    ensureAlive: async () => false,
+    navigateToChatGPT: async () => {},
+    startNewChat: async () => {},
+    registerProject: async () => {},
+    projectEntry: async () => (user === old ? oldProject : nextProject),
+  } as unknown as ChatGPTDriver;
+  for (const n of [1, 2]) {
+    const ctx = createContext({ owner: 'o', repo: 'r', number: n, url: `https://github.com/o/r/pull/${n}`, title: 'PR', author: 'o' });
+    ctx.conversationUrl = `https://chatgpt.com/c/old-${n}`;
+    saveContext(cfg, ctx);
+  }
+  const urls = () => listContexts(cfg).map(c => c.conversationUrl);
+  const rename = fs.renameSync;
+  try {
+    const flow = new AccountSwitch(cfg, () => driver);
+    await flow.apply('start');
+    user = fresh;
+
+    // 정리 전에 실패하면 아무것도 지우지 않았으므로 취소를 막지 않는다.
+    const saved = readFileSync('pr-review.config.json', 'utf8');
+    writeFileSync('pr-review.config.json', '{broken');
+    assert.equal(await flow.apply('complete'), false);
+    writeFileSync('pr-review.config.json', saved);
+    assert.equal(loadConfig().accountSwitchPending?.cleanupStarted, undefined);
+    assert.equal(urls().filter(Boolean).length, 2);
+
+    // 정리 도중 두 번째 PR 저장이 실패한다 — 한 PR 만 대화·회수 기록이 지워진 상태.
+    let saves = 0;
+    fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to).includes(`${path.sep}state${path.sep}`) && ++saves === 2) throw new Error('disk full');
+      return rename(from, to);
+    }) as typeof fs.renameSync;
+    syncBuiltinESMExports();
+    assert.equal(await flow.apply('complete'), false);
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+    assert.equal(urls().filter(Boolean).length, 1, '일부만 정리됐다');
+    assert.equal(loadConfig().accountSwitchPending?.cleanupStarted, true);
+
+    // 이전 계정으로 돌아와도 취소하지 않는다 — 재시작한 뒤에도.
+    user = old;
+    flow.request('cancel');
+    intents.drain();
+    assert.equal(await flow.apply('cancel'), false);
+    assert.match(flow.state.error!, /취소할 수 없/);
+    assert.equal(flow.blocked, true);
+    const restarted = new AccountSwitch(loadConfig(), () => driver);
+    assert.equal(await restarted.apply('cancel'), false);
+    assert.match(restarted.state.error!, /취소할 수 없/);
+    assert.equal(loadConfig().accountSwitchPending?.previousUser, 'old-id');
+    assert.equal(progress.state().snapshot.ready, false);
+
+    // 새 계정으로는 마칠 수 있다.
+    user = fresh;
+    assert.equal(await flow.apply('complete'), true);
+    assert.equal(loadConfig().accountSwitchPending, null);
+    assert.deepEqual(urls(), [undefined, undefined]);
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+    progress.enabled = false;
+    intents.drain();
+    process.chdir(cwd);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('세션을 묻는 사이 접수된 취소를 자동 완료가 덮어쓰지 않는다 (#75 리뷰)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'review-account-race-'));
+  const cwd = process.cwd();
+  process.chdir(dir);
+  progress.enabled = true;
+  writeFileSync('pr-review.config.json', JSON.stringify({
+    chatgptProjectUrl: 'https://chatgpt.com/g/g-p-1234-old/project', chatgptProjectName: 'Old project',
+  }));
+  const cfg = { ...loadConfig(), dataDir: path.join(dir, 'data') };
+  let registered = 0;
+  const driver = {
+    getSessionUser: async () => ({ id: 'old-id', email: 'old@example.test' }),
+    openAccountBrowser: async () => {},
+    hasOpenPage: () => true,
+    projectHomeUrl: () => 'https://chatgpt.com/g/g-p-5678-new/project',
+    registerProject: async () => { registered++; },
+  } as unknown as ChatGPTDriver;
+  try {
+    const flow = new AccountSwitch(cfg, () => driver);
+    await flow.apply('start');
+    let answer!: (user: { id: string; email: string }) => void;
+    let first = true;
+    driver.getSessionUser = () => {
+      if (!first) return Promise.resolve({ id: 'new-id', email: 'new@example.test' });
+      first = false;
+      return new Promise(resolve => { answer = resolve; });
+    };
+    const auto = flow.autoComplete();
+    await new Promise(resolve => setImmediate(resolve));
+    flow.request('cancel');
+    answer({ id: 'new-id', email: 'new@example.test' });
+    assert.equal(await auto, false);
+    assert.equal(flow.state.phase, 'restoring', '접수된 취소의 상태를 그대로 둔다');
+    assert.equal(registered, 0, '새 계정 등록을 시작하지 않는다');
+    assert.deepEqual(intents.drain(), [{ kind: 'account-switch', action: 'cancel' }]);
   } finally {
     progress.enabled = false;
     intents.drain();
