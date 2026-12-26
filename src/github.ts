@@ -5,6 +5,7 @@
  */
 
 import { execFile } from 'node:child_process';
+import os from 'node:os';
 import chalk from 'chalk';
 import type { PRInfo, DiffHunk, ReviewComment } from './types.js';
 
@@ -61,6 +62,10 @@ export async function parsePRInput(
  * **인자는 배열로 넘긴다.** 셸이 없으므로 인용부호를 우리가 쓰면 안 된다.
  * 셸에서 `-q ".owner.login"` 이던 것은 `['-q', '.owner.login']` 이 되고, 따옴표를
  * 그대로 남기면 gh 가 그 문자까지 값으로 받는다.
+ *
+ * **우선순위를 한 단계 올려 띄운다** (`raisePriority`). 같은 PC 의 다른 작업이 CPU 를 다
+ * 쓰면 gh 는 할 일이 거의 없는데도 차례를 못 받아 제한시간을 넘긴다. 제한시간을 늘리면
+ * 스캔이 그만큼 더 밀릴 뿐이다.
  */
 export async function gh(
   argv: string[],
@@ -75,6 +80,7 @@ export async function gh(
         if (error) reject(Object.assign(error, { stdout, stderr }));
         else resolve(stdout);
       });
+      raisePriority(child.pid);
       // EPIPE는 자식이 먼저 종료한 경우다. 실제 성공/실패는 종료 콜백이 결정한다.
       child.stdin?.on('error', () => {});
       child.stdin?.end(opts.input);
@@ -89,6 +95,20 @@ export async function gh(
     }
     throw e;
   }
+}
+
+/**
+ * gh 자식만 보통보다 한 단계 높인다. Windows 는 부모의 높은 우선순위를 자식에게 물려주지
+ * 않으므로 데몬이 아니라 띄운 자식마다 올려야 한다.
+ *
+ * 못 올려도 호출은 그대로 간다 — 이미 끝난 자식이거나 권한이 없는 경우(Linux·macOS 는
+ * 우선순위를 올리려면 관리자여야 한다)라 종전 속도로 도는 것뿐이다.
+ */
+function raisePriority(pid: number | undefined): void {
+  if (!pid) return; // 못 띄웠다 (ENOENT). 0 은 자식이 아니라 데몬 자신이다.
+  try {
+    os.setPriority(pid, os.constants.priority.PRIORITY_ABOVE_NORMAL);
+  } catch { /* 위 설명대로 종전 우선순위로 둔다 */ }
 }
 
 // ── PR 정보 ─────────────────────────────────────────────────

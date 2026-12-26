@@ -4,6 +4,7 @@ import cp, { spawn } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import os from 'node:os';
 import { fetchPRSyncData, fetchRepoProbe, gh, pollDelay, supportsEscapeFlag } from '../src/github.js';
 import { intents } from '../src/intents.js';
 
@@ -102,6 +103,32 @@ test('실제 notify 프로세스가 동시 리뷰 배열에서 대상 시작/게
     assert.equal(out.split('\n').filter(s => s.startsWith('posting  ')).length, 1, out);
     assert(!out.includes('o/r#2'), out);
   } finally { child.kill(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+});
+
+/** gh 대신 node 를 진짜 자식으로 띄운다. 표준입력이 닫힌 뒤(= 우선순위를 올린 뒤) 자기 우선순위를 답한다. */
+async function ghChildPriority(): Promise<number> {
+  const original = cp.execFile;
+  cp.execFile = ((_file: string, args: string[], opts: any, cb: any) => original(process.execPath, args, opts, cb)) as any;
+  syncBuiltinESMExports();
+  try {
+    return Number(await gh(['-e', "process.stdin.resume().on('end', () => console.log(os.getPriority()))"]));
+  } finally { cp.execFile = original; syncBuiltinESMExports(); }
+}
+
+test('gh 자식은 보통보다 한 단계 높은 우선순위로 돌고 데몬 자신은 그대로다', { skip: process.platform !== 'win32' }, async () => {
+  const own = os.getPriority();
+  assert.equal(await ghChildPriority(), os.constants.priority.PRIORITY_ABOVE_NORMAL);
+  assert.equal(os.getPriority(), own);
+});
+
+test('우선순위를 못 올려도 gh 호출은 실패하지 않는다', async () => {
+  const original = os.setPriority;
+  let tried = 0;
+  os.setPriority = (() => { tried++; throw new Error('EACCES'); }) as any;
+  try {
+    assert.ok(Number.isInteger(await ghChildPriority()));
+    assert.equal(tried, 1);
+  } finally { os.setPriority = original; }
 });
 
 test('--allow-escape-sequences 는 그 옵션을 아는 gh(2.97.0+)에만 붙인다', () => {
